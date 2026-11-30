@@ -722,10 +722,66 @@ index 0000000000000000000000000000000000000000..80c46a196934c3194ac94b2e6c1f5101
 +                break
 +    return MigrationReport(approval.preview, approval, enqueued, tuple(deliveries))
 diff --git a/plugins/platforms/discord/forum_bridge_profile_model.py b/plugins/platforms/discord/forum_bridge_profile_model.py
-index bf52fbcdbaea914347cff3dbdf75764074423298..6f9adc8f08b4cc582534c734aeff88bc3bae8a58 100644
+index bf52fbcdbaea914347cff3dbdf75764074423298..c9a0ec2857b280e1a3b97d1e87317ed2951db1e2 100644
 --- a/plugins/platforms/discord/forum_bridge_profile_model.py
 +++ b/plugins/platforms/discord/forum_bridge_profile_model.py
-@@ -430,7 +430,7 @@ async def _attempt(route, model, messages, config):
+@@ -20,6 +20,22 @@ _LOOPBACK = {'127.0.0.1', '::1'}
+ _PATH = re.compile(r'(?:/[a-zA-Z0-9._~-]+)*/?')
+ _MAX_BODY = 256 * 1024
+ 
++# Provider markers are identities, not destinations. Do not probe the CLI or
++# let the installed plugin/runtime try to authenticate on the forum's behalf.
++_BLOCKED_SUBSCRIPTIONS = {
++    'mistral-vibe-acp': ('acp://mistral-vibe', 'unsupported_vibe_acp_subscription'),
++    'antigravity-subscription-directsdk': ('agy://local', 'unsupported_antigravity_subscription'),
++}
++
++
++def subscription_transport_blocker(provider):
++    """Report a fixed blocker for an exact provider ID, without I/O.
++
++    None means this report does not cover the ID, not that it is supported.
++    """
++    entry = _BLOCKED_SUBSCRIPTIONS.get(provider)
++    return entry[1] if entry else None
++
+ 
+ class ProfileModelError(ValueError):
+     """Fixed diagnostic codes only (no config values, provider errors or transcript text)."""
+@@ -73,7 +89,9 @@ def _route(entry, *, primary=False):
+             if '${' in value:
+                 raise ProfileModelError('unresolved_route_setting')
+             if field == 'base_url' and value:
+-                _url(value)
++                blocked = _BLOCKED_SUBSCRIPTIONS.get(provider)
++                if not blocked or value != blocked[0]:
++                    _url(value)
+             if field == 'api_mode' and value and value not in _WIRES:
+                 raise ProfileModelError('unsupported_transport')
+             if field in {'key_env', 'api_key_env'} and value and not re.fullmatch(r'[A-Za-z_]\w*', value, re.ASCII):
+@@ -109,6 +127,10 @@ def _snapshot():
+ 
+ 
+ def _resolve(config, entry, primary):
++    requested = entry['provider'].lower()
++    if blocker := subscription_transport_blocker(requested):
++        raise ProfileModelError(blocker)
++
+     from agent.credential_sources import profile_owned_credentials_only
+     from hermes_constants import OPENROUTER_BASE_URL
+     from hermes_cli.auth import AuthError, PROVIDER_REGISTRY
+@@ -119,8 +141,9 @@ def _resolve(config, entry, primary):
+     from hermes_cli.runtime_provider_custom import _get_named_custom_provider
+     from providers import get_provider_profile
+ 
+-    requested = entry['provider'].lower()
+     canonical = normalize_provider(requested)
++    if blocker := subscription_transport_blocker(canonical):
++        raise ProfileModelError(blocker)
+     with frozen_runtime_config(config), installs_held(), profile_owned_credentials_only():
+         named = _get_named_custom_provider(requested, config=config, resolve_credentials=False)
+         registry = PROVIDER_REGISTRY.get(canonical) or PROVIDER_REGISTRY.get(requested)
+@@ -430,7 +453,7 @@ async def _attempt(route, model, messages, config):
      return checked_answer(_decode(body, route.mode, stream))
  
  
@@ -734,7 +790,7 @@ index bf52fbcdbaea914347cff3dbdf75764074423298..6f9adc8f08b4cc582534c734aeff88bc
      from agent.runtime_scope import bind_state, scope_for_profile
      from agent.secret_scope import is_multiplex_active
      from agent.session_client_env import client_env_scope
-@@ -461,6 +461,20 @@ async def complete(home, messages, *, before_attempt=None):
+@@ -461,6 +484,20 @@ async def complete(home, messages, *, before_attempt=None):
  
      async with asyncio.timeout(45):
          config, entries = await asyncio.to_thread(in_owner, _snapshot)
@@ -1386,3 +1442,79 @@ index 0000000000000000000000000000000000000000..d0fe7277f56d6d69cd49c993b1d9cc89
 +    assert not matches_project(tmp_path, pid, str(primary))
 +    with pytest.raises(AuthorityRefusal):
 +        prove_desktop_project(tmp_path, params, str(primary))
+diff --git a/tests/plugins/platforms/discord/test_forum_bridge_profile_model.py b/tests/plugins/platforms/discord/test_forum_bridge_profile_model.py
+index fb89eeabccde46b54f980adb390047f3d92e0b16..f0c052d266c30d5af518cab646a4f0e3d135f8cb 100644
+--- a/tests/plugins/platforms/discord/test_forum_bridge_profile_model.py
++++ b/tests/plugins/platforms/discord/test_forum_bridge_profile_model.py
+@@ -1,6 +1,7 @@
+ """The provider-only lane uses real config and auth resolution with the network replaced."""
+ import json
+ import socket
++import subprocess
+ 
+ import httpx
+ import pytest
+@@ -195,6 +196,63 @@ async def test_ambient_credential_provider_is_refused(tmp_path, monkeypatch):
+     assert exc.value.args[0] == 'unsupported_transport'
+ 
+ 
++@pytest.mark.asyncio
++@pytest.mark.parametrize('provider,base,code', [
++    ('mistral-vibe-acp', 'acp://mistral-vibe', 'unsupported_vibe_acp_subscription'),
++    ('antigravity-subscription-directsdk', 'agy://local', 'unsupported_antigravity_subscription'),
++])
++@pytest.mark.parametrize('mode', ['primary_blocked', 'fallback_blocked', 'primary_success'])
++async def test_subscription_capability_fails_closed(tmp_path, monkeypatch, provider, base, code, mode):
++    from hermes_cli import runtime_provider
++
++    calls, authorized = [], []
++    codex = 'https://chatgpt.com/backend-api/codex'
++    blocked = {'provider': provider, 'model': 'subscription-model', 'base_url': base}
++    primary = blocked if mode == 'primary_blocked' else {'provider': 'openai-codex', 'default': 'codex-primary'}
++    fallbacks = [{'provider': 'openai-codex', 'model': 'codex-fallback'}, blocked,
++                 {'provider': 'openrouter', 'model': 'must-not-run'}]
++    configure(tmp_path, monkeypatch, primary, fallback_providers=fallbacks)
++
++    def no_cli(*args, **kwargs):
++        pytest.fail('subscription CLI must not start')
++
++    def resolve(*, requested, target_model, **kwargs):
++        assert requested == 'openai-codex' and target_model in {'codex-primary', 'codex-fallback'}
++        return {'provider': requested, 'model': target_model, 'base_url': codex,
++                'api_mode': 'codex_responses', 'api_key': 'fixture-token'}
++
++    def wire(request):
++        assert str(request.url) == codex + '/responses'
++        data = json.loads(request.content)
++        assert data['input'] == [{'type': 'message', **_MESSAGES[0]}] and data['store'] is False
++        calls.append(data['model'])
++        if mode != 'primary_success':
++            return httpx.Response(429)
++        message = {'type': 'message', 'role': 'assistant', 'status': 'completed',
++                   'content': [{'type': 'output_text', 'text': 'fixture answer'}]}
++        event = {'type': 'response.completed', 'response': {'status': 'completed', 'output': [message]}}
++        return httpx.Response(200, text=f'data: {json.dumps(event)}\n\n',
++                              headers={'content-type': 'text/event-stream'})
++
++    async def authorize():
++        authorized.append(True)
++
++    monkeypatch.setattr(subprocess, 'Popen', no_cli)
++    monkeypatch.setattr(runtime_provider, 'resolve_runtime_provider', resolve)
++    mock_wire(monkeypatch, wire)
++    assert routing.subscription_transport_blocker(provider) == code
++    assert routing.subscription_transport_blocker('unreported-provider') is None
++    if mode == 'primary_success':
++        assert await routing.complete(tmp_path, _MESSAGES, before_attempt=authorize) == 'fixture answer'
++        assert calls == ['codex-primary']
++    else:
++        with pytest.raises(routing.ProfileModelError) as exc:
++            await routing.complete(tmp_path, _MESSAGES, before_attempt=authorize)
++        assert str(exc.value) == code
++        assert calls == ([] if mode == 'primary_blocked' else ['codex-primary', 'codex-fallback'])
++    assert len(authorized) == len(calls)
++
++
+ def test_profile_owned_credentials_only_gates_shared_state(monkeypatch, tmp_path):
+     import hermes_constants
+     from agent.credential_sources import (adopt_external_logins_enabled, profile_owned_credentials_only,
