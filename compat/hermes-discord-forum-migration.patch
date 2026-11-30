@@ -1,7 +1,8 @@
 diff --git a/gateway/session_local.py b/gateway/session_local.py
+index 303c4e72b037f16518e71b86ab313dc2afb13e8b..e5976e355940607fd72ef1b9baefa1a2dc9a8569 100644
 --- a/gateway/session_local.py
 +++ b/gateway/session_local.py
-@@ -318,6 +318,9 @@
+@@ -318,6 +318,9 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
      from gateway.session_policy import build_policy, BYPASS_FIELDS, FOLLOW_ADOPTED, LOCAL_DESKTOP_CHAT
      from gateway.run import _resolve_gateway_model
      from dataclasses import replace
@@ -11,7 +12,7 @@ diff --git a/gateway/session_local.py b/gateway/session_local.py
      private_secrets = dict(trusted_secrets or {})
      client_key = params.get('api_key')  # the client's own; an alias's key is the owner's expansion
      if trusted_policy is not None:
-@@ -384,6 +387,9 @@
+@@ -384,6 +387,9 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
              if key is None or not hmac.compare_digest(key, params.get('api_key') or ''):
                  raise AuthorityRefusal('admission_conflict')
          return restore_local_session(authority, sid)
@@ -22,9 +23,10 @@ diff --git a/gateway/session_local.py b/gateway/session_local.py
      if launch_skills(params) and skills_prompt is None:
          # `-s` is rendered off-loop by the RPC handler (render_launch_skills); a caller that
 diff --git a/gateway/session_policy.py b/gateway/session_policy.py
+index 55a0daf5eb6954e9f2906edb3f1c2423f68ba942..37941e3aa484166d3c33cdf33ba02c68ece9b5b5 100644
 --- a/gateway/session_policy.py
 +++ b/gateway/session_policy.py
-@@ -17,7 +17,7 @@
+@@ -17,7 +17,7 @@ CREATE_FIELDS = frozenset({'request_id', 'source', 'cwd', 'model', 'toolsets',
                             'yolo', 'safe_mode', 'ignore_user_config',
                             'skills', 'checkpoints', 'accept_hooks', 'pass_session_id', 'follow_profile_config',
                             'service_tier', 'cwd_explicit', 'run_budget', 'verbose', 'row_cwd', 'client_env',
@@ -33,7 +35,7 @@ diff --git a/gateway/session_policy.py b/gateway/session_policy.py
  # Sections a ``follow_profile_config`` session re-reads from the owning profile's CURRENT config each
  # turn (main's Bot Chat row), credentials included: a frozen key never crosses a profile route change.
  FOLLOW_MODEL_SECTIONS = ('model', 'providers', 'custom_providers', 'fallback_providers', 'fallback_model', 'model_aliases')
-@@ -168,6 +168,8 @@
+@@ -168,6 +168,8 @@ class LocalSessionPolicy:
      # An ACP session's edit approval (``session.mutate edit_policy``; main's ACP modes): ``ask`` (Default),
      # ``workspace_session`` (Accept Edits) or ``session`` (Don't Ask). Sensitive paths always ask.
      edit_approval_policy: str = 'ask'
@@ -42,200 +44,9 @@ diff --git a/gateway/session_policy.py b/gateway/session_policy.py
  
      def client_env(self):
          return None if self.client_env_json is None else json.loads(self.client_env_json)
-diff --git a/plugins/platforms/discord/forum_bridge.py b/plugins/platforms/discord/forum_bridge.py
---- a/plugins/platforms/discord/forum_bridge.py
-+++ b/plugins/platforms/discord/forum_bridge.py
-@@ -5,7 +5,7 @@
- import json
- import re
- import sqlite3
--from collections.abc import Iterator, Sequence
-+from collections.abc import Iterable, Iterator, Sequence
- from contextlib import closing, contextmanager
- from dataclasses import asdict, dataclass
- from enum import StrEnum
-@@ -225,6 +225,11 @@
-     return _json(["send", message_id, number])
- 
- 
-+def _history_key(approval: str, title: str, parts: Sequence[Part]) -> str:
-+    fingerprint = sha256(_json([title, [asdict(part) for part in parts]]).encode()).hexdigest()
-+    return f"history-v2:{approval}:{fingerprint}"
-+
-+
- class ForumBridge:
-     """Own one dedicated database per profile/destination; the caller provides its path."""
- 
-@@ -327,6 +332,39 @@
-             row = conn.execute("SELECT * FROM bindings WHERE session_id = ?", (session_id,)).fetchone()
-             return self._binding(conn, row) if row else None
- 
-+    def history_snapshot(self, session_ids: Iterable[str]) -> dict[str, tuple[Binding, str | None]]:
-+        with self._read() as conn, conn:
-+            conn.execute("BEGIN")
-+            return self._history_snapshot(conn, session_ids)
-+
-+    def _history_snapshot(self, conn, session_ids):
-+        result = {}
-+        for sid in session_ids:
-+            row = conn.execute("SELECT * FROM bindings WHERE session_id = ?", (sid,)).fetchone()
-+            if row is not None:
-+                result[sid] = (self._binding(conn, row), row["history"])
-+        return result
-+
-+    def install_history(self, check: DestinationCheck, *, approval: str, selected: Sequence[str],
-+                        snapshot: dict[str, tuple[Binding, str | None]],
-+                        manifests: dict[str, tuple[str, tuple[Part, ...]]]) -> None:
-+        """Reserve the approved selection atomically; never adopt another publication's binding."""
-+        self.validate_destination(check)
-+        with self._write() as conn:
-+            if self._history_snapshot(conn, selected) != snapshot:
-+                raise BridgeConflict("binding changed before historical enqueue")
-+            for sid, (title, parts) in manifests.items():
-+                key = _history_key(approval, title, parts)
-+                if sid in snapshot:
-+                    if snapshot[sid][1] != key or snapshot[sid][0].phase is Phase.DELETED:
-+                        raise BridgeConflict("historical binding or manifest changed")
-+                    continue
-+                conn.execute("INSERT INTO bindings (session_id, history) VALUES (?, ?)", (sid, key))
-+                self._queue(conn, sid, "create_thread", Kind.CREATE_THREAD, {"title": title}, historical=True)
-+                for part in parts:
-+                    self._queue(conn, sid, _part_key(part.message_id, part.number), Kind.SEND,
-+                                asdict(part), historical=True)
-+
-     def by_thread(self, thread_id: str) -> Binding | None:
-         _snowflake(thread_id)
-         with self._read() as conn, conn:
-@@ -629,10 +667,17 @@
-                                (session_id,)).fetchone()
-             return self._operation(row) if row else None
- 
--    def claim(self, operation_id: str, *, check: DestinationCheck | None = None) -> Operation | None:
-+    def claim(self, operation_id: str, *, check: DestinationCheck | None = None,
-+              history_approval: str | None = None) -> Operation | None:
-         """Commit uncertainty before making the external call; no retry timer steals it."""
-         with self._write() as conn:
-             row = self._find_work(conn, operation_id)
-+            if row['historical']:
-+                key = conn.execute('SELECT history FROM bindings WHERE session_id = ?',
-+                                   (row['session_id'],)).fetchone()[0] or ''
-+                if key.startswith('history-v2:') and (
-+                        not history_approval or not key.startswith(f'history-v2:{history_approval}:')):
-+                    raise BridgeConflict('historical work requires its exact approval')
-             if row["state"] != State.PENDING or (row["kind"] != Kind.RENAME_DELETED and conn.execute(
-                 """SELECT 1 FROM outbox WHERE session_id = ? AND seq < ? AND state IN ('pending', 'uncertain')""",
-                 (row["session_id"], row["seq"]),
-@@ -651,6 +696,15 @@
-                          (operation_id,))
-             return self._operation(self._find_work(conn, operation_id))
- 
-+    def release_unsubmitted_history(self, operation_id: str, attempt: int) -> None:
-+        """Only the first-send owner may call this, after a known preflight failure and before any POST."""
-+        with self._write() as conn:
-+            conn.execute("""UPDATE outbox SET state = 'pending' WHERE operation_id = ? AND attempt = ?
-+                AND state = 'uncertain' AND historical = 1 AND EXISTS (
-+                    SELECT 1 FROM bindings b WHERE b.session_id = outbox.session_id
-+                    AND b.history LIKE 'history-v2:%'
-+                    AND NOT b.session_deleted AND NOT b.thread_deleted)""", (operation_id, attempt))
-+
-     def confirm(self, operation_id: str, attempt: int, *, remote_id: str | None = None,
-                 thread_id: str | None = None, hermes_id: str | None = None) -> None:
-         """Commit effect evidence and indexes together; repeated identical receipts are harmless."""
-diff --git a/plugins/platforms/discord/forum_bridge_history.py b/plugins/platforms/discord/forum_bridge_history.py
---- a/plugins/platforms/discord/forum_bridge_history.py
-+++ b/plugins/platforms/discord/forum_bridge_history.py
-@@ -174,6 +174,15 @@
-     return tuple(sorted(set(observation.reader_ids)))
- 
- 
-+async def current_audience(journal: ForumBridge, reader: AudienceReader) -> tuple[str, ...]:
-+    """Fresh exact audience of the journal's destination right now.
-+
-+    Reused before enqueueing an approved selection and immediately before every
-+    publication; any drift from the approved reader set is a revocation.
-+    """
-+    return await _audience(journal, reader)
-+
-+
- def _read_entries(home: Path, path: Path, destination: Destination, ids: tuple[str, ...],
-                   stored_project_owner: StoredProjectOwner | None) -> tuple[HistoryEntry, ...]:
-     with open_persistence_reader(home) as store:
-diff --git a/plugins/platforms/discord/forum_bridge_transport.py b/plugins/platforms/discord/forum_bridge_transport.py
---- a/plugins/platforms/discord/forum_bridge_transport.py
-+++ b/plugins/platforms/discord/forum_bridge_transport.py
-@@ -111,6 +111,13 @@
-     async def __call__(self, blob_ref: str, *, max_bytes: int) -> bytes | None: ...
- 
- 
-+class PreSubmit(Protocol):
-+    """Revalidate the exact approved scope after the claim and immediately before
-+    every external publication. False means revoked: nothing may be submitted."""
-+
-+    async def __call__(self, op: Operation) -> bool: ...
-+
-+
- class Outcome(StrEnum):
-     CONFIRMED = "confirmed"
-     UNCERTAIN = "uncertain"
-@@ -161,10 +168,14 @@
-         attachment_store: AttachmentStore | None = None,
-         upload_budget: int = MAX_UPLOAD_BYTES,
-         timeout: float = 30,
-+        history_approval: str | None = None,
-+        pre_submit: PreSubmit | None = None,
-     ) -> None:
-         bot_id = client.bot_id
-         if not _snowflake(bot_id) or type(upload_budget) is not int or upload_budget <= 0 or not 0 < timeout < float("inf"):
-             raise ValueError("expected a Discord bot ID, positive upload budget and finite timeout")
-+        if history_approval is not None and not re.fullmatch(r"[0-9a-f]{64}", history_approval):
-+            raise ValueError("history_approval must be a preview fingerprint")
-         self._bridge = bridge
-         self._client = client
-         self._bot_id = bot_id
-@@ -172,6 +183,8 @@
-         self._attachment_store = attachment_store
-         self._upload_budget = min(upload_budget, MAX_UPLOAD_BYTES)
-         self._timeout = timeout
-+        self._history_approval = history_approval
-+        self._pre_submit = pre_submit
- 
-     async def check_destination(self, *, rename=False) -> DestinationCheck:
-         """Resolve the configured category/forum by immutable IDs, never by name."""
-@@ -263,6 +276,12 @@
-         deliveries = [await self._deliver(op) for op in self._bridge.open_work() if op.kind in _OUTBOUND_KINDS]
-         return tuple(deliveries)
- 
-+    async def drain_history(self) -> tuple[Delivery, ...]:
-+        """Visit at most one queue head per historical binding, in journal order."""
-+        deliveries = [await self._deliver(op) for op in self._bridge.open_work()
-+                      if op.historical and op.kind in _OUTBOUND_KINDS]
-+        return tuple(deliveries)
-+
-     async def dispatch_live(self, session_id, operation_ids, *, still_eligible) -> Outcome:
-         """Only this capture's own work; never sweep history or replay a prior uncertain write."""
-         for op_id in operation_ids:
-@@ -307,9 +326,18 @@
-         except (DiscordCallError, TimeoutError):
-             return Delivery(op.operation_id, Outcome.BLOCKED, "could not prepare or validate Discord destination")
- 
--        claimed = await asyncio.to_thread(self._bridge.claim, op.operation_id, check=check)
-+        try:
-+            claimed = await asyncio.to_thread(self._bridge.claim, op.operation_id, check=check,
-+                                              history_approval=self._history_approval)
-+        except BridgeConflict as exc:
-+            return Delivery(op.operation_id, Outcome.BLOCKED, str(exc))
-         if claimed is None:
-             return Delivery(op.operation_id, Outcome.SKIPPED, "operation was no longer claimable")
-+        if self._pre_submit is not None and not await self._pre_submit(claimed):
-+            # Nothing was submitted: a historical claim may safely return to pending.
-+            if claimed.historical:
-+                await asyncio.to_thread(self._bridge.release_unsubmitted_history, claimed.operation_id, claimed.attempt)
-+            return Delivery(op.operation_id, Outcome.BLOCKED, "approval revoked before publication")
-         try:
-             async with asyncio.timeout(self._timeout):
-                 await self._submit(claimed, payload)
 diff --git a/gateway/session_project_ownership.py b/gateway/session_project_ownership.py
 new file mode 100644
+index 0000000000000000000000000000000000000000..7852ea892bbf16922b00b0454103d98cc5151d43
 --- /dev/null
 +++ b/gateway/session_project_ownership.py
 @@ -0,0 +1,28 @@
@@ -267,11 +78,493 @@ new file mode 100644
 +            or params.get('row_cwd', cwd) != cwd or not matches_project(home, project_id, cwd)):
 +        raise AuthorityRefusal('invalid_params', field='project_id', detail='requires the exact active project and explicit canonical primary')
 +    return project_id
+diff --git a/plugins/platforms/discord/HISTORICAL_MIGRATION.md b/plugins/platforms/discord/HISTORICAL_MIGRATION.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a5c9d718184c91a822f5bf1936c7e5d8c2c8654
+--- /dev/null
++++ b/plugins/platforms/discord/HISTORICAL_MIGRATION.md
+@@ -0,0 +1,68 @@
++# Historical migration (preview-only approval, then dispatchable publication)
++
++`forum_bridge_migration.run_migration` is the smallest native entrypoint for moving selected
++historical Desktop chats into the single-project forum bridge. It runs offline against a fake
++connector exactly as it runs against the live one: the caller supplies the audience reader and
++the Discord client.
++
++Flow: `preview_history` (read-only) → operator reviews the fingerprint → `approve_history` with
++that exact fingerprint → `enqueue_history` → `drain_history` publication. Without an explicit
++`approved_fingerprint`, the run is preview-only: nothing is enqueued, published, or even bound.
++
++## Proven project ownership (no guessing old chats)
++
++A session is eligible only when its frozen creation policy carries `desktop_project_id`, stamped
++by the native creation authority at `session.create` time (`gateway/session_project_ownership.py`
++`prove_desktop_project`) after proving the exact active, non-archived project whose canonical
++primary is the session's explicit `cwd`. `forum_bridge_migration.stored_project_owner` reads that
++field from the immutable receipt. Title, display name, cwd heuristics, message text, or a
++matching sidebar folder are never used to assign a project.
++
++### Ineligible legacy sessions, and why
++
++Sessions committed by builds before native project ownership have no `desktop_project_id` in
++their receipt, so they are always `no_exact_project_assignment` and are never previewed into a
++manifest, enqueued, or read beyond the eligibility check. Concretely excluded:
++
++- **Legacy/unproven sessions** — no `desktop_project_id` in the frozen policy (older builds), or
++  a value for a different project: no exact ownership proof, and ownership is never guessed.
++- **Already-bound sessions** — `already_bound` (live publication) and `discord_origin` (imported
++  thread): republishing them would duplicate an existing thread.
++- **Not a verified Desktop chat** — `not_eligible`: non-`local`/`gui` source, not
++  `created_source='desktop'`, archived/hidden, a parent or compression descendant, an implicit
++  (non-explicit) cwd, or a missing `desktop_local` mark.
++- **Oversized or non-text history** — `history_too_large` (>512 rows, or a message over 7200
++  chars after redaction) and `no_plain_text` (tool rows, platform echoes, display metadata, empty
++  text): only bounded plain `user`/`assistant` text migrates, in 888-char parts.
++
++Preview additionally requires a verified restricted forum and an exact, complete audience
++(`reader_ids`); the audience is re-observed and must match the approved set before enqueue and
++immediately before every publication. Any drift is a revocation: enqueue refuses, and a claimed
++but unsubmitted historical operation is released back to `pending` with zero Discord writes.
++
++## Durability and bounds
++
++- Selection is explicit (1–50 exact session IDs); nothing is ever enumerated from a transcript
++  index. Approval binds a versioned fingerprint over destination, audience, entries, and parts;
++  a stale preview cannot be approved.
++- `install_history` reserves the whole selection atomically under `history-v2:{approval}:…`
++  binding keys. On an exact rerun only those bindings are treated as they were before install
++  when recomputing the fingerprint. The current approved scope, binding keys and stored work
++  must still match. Completed work is a no-op; pending work reuses its original operation IDs.
++- Only approved candidate sessions are drained. The source and audience are checked again
++  before each Discord write. A changed source, audience, selection, or incomplete installation
++  does not authorize new writes under the old approval.
++- `claim` on `history-v2:` work requires the exact approval fingerprint; `confirm` needs a
++  scoped receipt with the operation marker. An uncertain head stops the run and is reported
++  on an exact rerun without resubmitting. Reconcile by targeted read (`transport.reconcile`).
++- Bounds: 50 sessions, 512 rows/session, 7200 chars/message, 888-char parts, ≤4608 parts per
++  entry, ≤1024 parts per plan, 4000-char (UTF-16) Discord cap enforced at send time.
++
++## Offline verification
++
++`tests/plugins/platforms/discord/test_forum_bridge_migration.py` exercises the real temp Hermes
++storage (`open_persistence` + `projects.db`) with a fake Discord client and a mutable fake
++audience: end-to-end preview/approve/enqueue/publish, preview-only without a fingerprint,
++audience revocation before enqueue and before publication (including claim gating and the
++release-to-pending path), duplicate-free re-runs, and excluded no-project chats whose
++transcripts are asserted never to be read.
+diff --git a/plugins/platforms/discord/adapter.py b/plugins/platforms/discord/adapter.py
+index 086d1d6ea6183fd4ae2b0b969b9113e0d0be738c..19e934c72a3e74c1c486db401bab68282f066d22 100644
+--- a/plugins/platforms/discord/adapter.py
++++ b/plugins/platforms/discord/adapter.py
+@@ -1214,6 +1214,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
+         super().__init__(config, Platform.DISCORD)
+         from plugins.platforms.discord.forum_bridge_ingress import Pilot
+         self._forum_pilot = Pilot.parse((config.extra or {}).get('forum_pilot'))
++        self._forum_thread_controls = None
++        self._forum_interactions = MessageDeduplicator()
+         self._forum_publications = {}
+         self._client: Optional[commands.Bot] = None
+         # Last successful application_info() for self._client; cleared whenever the client is replaced.
+@@ -1480,6 +1482,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
+             self._last_dispatched_event_monotonic = None
+             adapter_self = self  # capture for closure
+             event_client = self._client
++            self._forum_thread_controls = None
+             assert event_client is not None
+             project_forums_online = False
+ 
+@@ -1835,6 +1838,71 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
+         pilot = getattr(self, '_forum_pilot', None)
+         return pilot is not None and pilot.isolates(channel, guild_id, channel_id)
+ 
++    def install_forum_thread_controls(self, bot, controls) -> bool:
++        """Attach the project-thread panel to this client's restricted forum pilot only."""
++        pilot = self._forum_pilot
++        sdk = discord
++        if (sdk is None or bot is None or bot is not self._client or self._disconnecting or pilot is None
++                or not pilot.text_runtime_enabled or self._forum_thread_controls is not None
++                or controls.adapter is not self or controls.pilot is not pilot or controls.runtime.bot is not bot):
++            return False
++
++        async def on_thread_control(interaction):
++            from .forum_bridge_auth import _is_id
++
++            if (self._client is not bot or self._forum_thread_controls is not mount
++                    or self._forum_pilot is not pilot or self._disconnecting or not self._ready_event.is_set()
++                    or interaction.type not in (sdk.InteractionType.component, sdk.InteractionType.modal_submit)
++                    or interaction.guild_id != pilot.scope.guild_id
++                    or bot.user is None or interaction.application_id != bot.application_id or interaction.response.is_done()
++                    or not _is_id(interaction.id) or not _is_id(interaction.channel_id)):
++                return
++            channel, message = interaction.channel, interaction.message
++            if (not isinstance(channel, sdk.Thread) or channel.id != interaction.channel_id
++                    or channel.guild.id != pilot.scope.guild_id or channel.parent_id != pilot.scope.forum_id
++                    or channel.type != sdk.ChannelType.public_thread or message is None
++                    or message.channel.id != channel.id or message.author.id != bot.user.id
++                    or message.webhook_id is not None or not message.flags.components_v2):
++                return
++            custom = interaction.data.get('custom_id') if isinstance(interaction.data, dict) else None
++            if not isinstance(custom, str):
++                return
++            if interaction.type == sdk.InteractionType.modal_submit:
++                if not pilot.bounded_objectives or not custom.startswith('dhm:v1:goal:'):
++                    return
++            elif not (custom.startswith(('dhm:v1:mode:', 'dhm:v1:refresh:', 'dhm:v1:details:')) or (
++                    pilot.bounded_objectives and custom.startswith(
++                        ('dhm:v1:start:', 'dhm:v1:pause:', 'dhm:v1:resume:', 'dhm:v1:stop:')))):
++                return
++            if self._forum_interactions.is_duplicate(str(interaction.id)):
++                return
++            # Fresh Discord authorization and canonical message/active binding proof live in the
++            # panel. Its existing SQLite interaction claim is the durable dedupe for state changes.
++            await controls.interact(interaction)
++
++        mount = (bot, controls)
++        bot.add_listener(on_thread_control, 'on_interaction')
++        self._forum_thread_controls = mount
++        return True
++
++    async def forum_thread_turn_mode(self, client, pilot, sid, thread_id, member_id):
++        """Read mode only at restricted turn entry, never from a generic chat handler."""
++        if self._client is not client or self._forum_pilot is not pilot or self._disconnecting:
++            return None
++        mount = self._forum_thread_controls
++        if mount is None:
++            return 'chat'
++        if mount[0] is not client or not self._ready_event.is_set():
++            return None
++        try:
++            mode = await mount[1].prepare(sid, thread_id, member_id)
++        except Exception as exc:  # health: allow BLE001 -- a panel failure must not silently become Chat.
++            logger.warning('Discord forum thread controls could not verify mode (%s)', type(exc).__name__)
++            return None
++        if self._forum_thread_controls is mount and mode in ('chat', 'plan'):
++            return mode
++        return None
++
+     def _forum_pilot_isolates_interaction(self, interaction):
+         return self._forum_pilot_isolates_channel(
+             getattr(interaction, 'channel', None), getattr(interaction, 'guild_id', None),
+@@ -2275,6 +2343,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
+     async def disconnect(self) -> None:
+         """Disconnect from Discord."""
+         self._disconnecting = True
++        self._forum_thread_controls = None
+         if self._project_forums is not None:
+             await self._project_forums.stop()
+         # Cancel the liveness probe first so it can't fire a spurious fatal/reconnect mid-teardown.
+diff --git a/plugins/platforms/discord/forum_bridge.py b/plugins/platforms/discord/forum_bridge.py
+index 5f5cedb8b3f7ba690881785e78f96bbd5adee2b7..ab2ef3b9f80c351ecb9a681ce5f14c94622a7383 100644
+--- a/plugins/platforms/discord/forum_bridge.py
++++ b/plugins/platforms/discord/forum_bridge.py
+@@ -5,7 +5,7 @@ from __future__ import annotations
+ import json
+ import re
+ import sqlite3
+-from collections.abc import Iterator, Sequence
++from collections.abc import Iterable, Iterator, Sequence
+ from contextlib import closing, contextmanager
+ from dataclasses import asdict, dataclass
+ from enum import StrEnum
+@@ -225,6 +225,11 @@ def _part_key(message_id: str, number: int) -> str:
+     return _json(["send", message_id, number])
+ 
+ 
++def _history_key(approval: str, title: str, parts: Sequence[Part]) -> str:
++    fingerprint = sha256(_json([title, [asdict(part) for part in parts]]).encode()).hexdigest()
++    return f"history-v2:{approval}:{fingerprint}"
++
++
+ class ForumBridge:
+     """Own one dedicated database per profile/destination; the caller provides its path."""
+ 
+@@ -327,6 +332,48 @@ class ForumBridge:
+             row = conn.execute("SELECT * FROM bindings WHERE session_id = ?", (session_id,)).fetchone()
+             return self._binding(conn, row) if row else None
+ 
++    def history_snapshot(self, session_ids: Iterable[str]) -> dict[str, tuple[Binding, str | None]]:
++        with self._read() as conn, conn:
++            conn.execute("BEGIN")
++            return self._history_snapshot(conn, session_ids)
++
++    def _history_snapshot(self, conn, session_ids):
++        result = {}
++        for sid in session_ids:
++            row = conn.execute("SELECT * FROM bindings WHERE session_id = ?", (sid,)).fetchone()
++            if row is not None:
++                result[sid] = (self._binding(conn, row), row["history"])
++        return result
++
++    def install_history(self, check: DestinationCheck, *, approval: str, selected: Sequence[str],
++                        snapshot: dict[str, tuple[Binding, str | None]],
++                        manifests: dict[str, tuple[str, tuple[Part, ...]]]) -> None:
++        """Reserve the approved selection atomically; never adopt another publication's binding."""
++        self.validate_destination(check)
++        with self._write() as conn:
++            if self._history_snapshot(conn, selected) != snapshot:
++                raise BridgeConflict("binding changed before historical enqueue")
++            for sid, (title, parts) in manifests.items():
++                key = _history_key(approval, title, parts)
++                work = [("create_thread", Kind.CREATE_THREAD, {"title": title})]
++                work.extend((_part_key(part.message_id, part.number), Kind.SEND, asdict(part)) for part in parts)
++                if sid in snapshot:
++                    if snapshot[sid][1] != key or snapshot[sid][0].phase is Phase.DELETED:
++                        raise BridgeConflict("historical binding or manifest changed")
++                    prior = conn.execute("""SELECT work_key, kind, payload, state, remote_id FROM outbox
++                        WHERE session_id = ? AND historical = 1 ORDER BY seq LIMIT ?""",
++                        (sid, len(work) + 1)).fetchall()
++                    if ([(row["work_key"], row["kind"], row["payload"]) for row in prior]
++                            != [(work_key, kind, _json(payload)) for work_key, kind, payload in work]
++                            or any(row["state"] not in (State.PENDING, State.UNCERTAIN, State.DONE) for row in prior)
++                            or any((row["state"] == State.DONE) != (row["remote_id"] is not None) for row in prior)
++                            or prior[0]["remote_id"] != snapshot[sid][0].thread_id):
++                        raise BridgeConflict("historical outbox no longer matches the approved manifest")
++                    continue
++                conn.execute("INSERT INTO bindings (session_id, history) VALUES (?, ?)", (sid, key))
++                for work_key, kind, payload in work:
++                    self._queue(conn, sid, work_key, kind, payload, historical=True)
++
+     def by_thread(self, thread_id: str) -> Binding | None:
+         _snowflake(thread_id)
+         with self._read() as conn, conn:
+@@ -629,10 +676,18 @@ class ForumBridge:
+                                (session_id,)).fetchone()
+             return self._operation(row) if row else None
+ 
+-    def claim(self, operation_id: str, *, check: DestinationCheck | None = None) -> Operation | None:
++    def claim(self, operation_id: str, *, check: DestinationCheck | None = None,
++              history_approval: str | None = None) -> Operation | None:
+         """Commit uncertainty before making the external call; no retry timer steals it."""
+         with self._write() as conn:
+             row = self._find_work(conn, operation_id)
++            if row['historical'] or history_approval is not None:
++                key = conn.execute('SELECT history FROM bindings WHERE session_id = ?',
++                                   (row['session_id'],)).fetchone()[0] or ''
++                if (history_approval is not None or key.startswith('history-v2:')) and not (
++                    row['historical'] and history_approval and key.startswith(f'history-v2:{history_approval}:')
++                ):
++                    raise BridgeConflict('historical work requires its exact approval')
+             if row["state"] != State.PENDING or (row["kind"] != Kind.RENAME_DELETED and conn.execute(
+                 """SELECT 1 FROM outbox WHERE session_id = ? AND seq < ? AND state IN ('pending', 'uncertain')""",
+                 (row["session_id"], row["seq"]),
+@@ -651,6 +706,15 @@ class ForumBridge:
+                          (operation_id,))
+             return self._operation(self._find_work(conn, operation_id))
+ 
++    def release_unsubmitted_history(self, operation_id: str, attempt: int) -> None:
++        """Only the first-send owner may call this, after a known preflight failure and before any POST."""
++        with self._write() as conn:
++            conn.execute("""UPDATE outbox SET state = 'pending' WHERE operation_id = ? AND attempt = ?
++                AND state = 'uncertain' AND historical = 1 AND EXISTS (
++                    SELECT 1 FROM bindings b WHERE b.session_id = outbox.session_id
++                    AND b.history LIKE 'history-v2:%'
++                    AND NOT b.session_deleted AND NOT b.thread_deleted)""", (operation_id, attempt))
++
+     def confirm(self, operation_id: str, attempt: int, *, remote_id: str | None = None,
+                 thread_id: str | None = None, hermes_id: str | None = None) -> None:
+         """Commit effect evidence and indexes together; repeated identical receipts are harmless."""
+diff --git a/plugins/platforms/discord/forum_bridge_history.py b/plugins/platforms/discord/forum_bridge_history.py
+index 748eb33d6d312c39546d0e715b471e292969f046..7d0ee78d541c8bbc80e379c797b27294065dac36 100644
+--- a/plugins/platforms/discord/forum_bridge_history.py
++++ b/plugins/platforms/discord/forum_bridge_history.py
+@@ -21,13 +21,24 @@ from persistence.core.errors import AuthorityRefusal
+ from persistence.core.identity import SessionId
+ from persistence_assembly import Persistence, open_persistence_reader
+ 
+-from .forum_bridge import BridgeConflict, Content, Destination, DestinationCheck, ForumBridge, Part
++from .forum_bridge import (
++    Binding,
++    BridgeConflict,
++    Content,
++    Destination,
++    DestinationCheck,
++    ForumBridge,
++    Part,
++    Phase,
++    _history_key,
++)
+ 
+ 
+ _VERSION = 1
+ _MAX_SESSIONS = 50
+ _MAX_ROWS = 512
+ _MAX_CHARS = 7200
++_BindingSnapshot = dict[str, tuple[Binding, str | None]]
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+@@ -80,6 +91,7 @@ class HistoryApproval:
+     """Read-only result; not a durable receipt or a dispatch authorization."""
+ 
+     preview: HistoryPreview
++    binding_snapshot: tuple[tuple[str, tuple[Binding, str | None]], ...] = field(compare=False, repr=False)
+ 
+ 
+ def _digest(value: object) -> str:
+@@ -122,14 +134,18 @@ def _verified_desktop(store: Persistence, row: SessionRecord, destination: Desti
+ 
+ 
+ def _entry(store: Persistence, journal: ForumBridge, sid: SessionId,
+-           stored_project_owner: StoredProjectOwner | None) -> HistoryEntry:
++           stored_project_owner: StoredProjectOwner | None,
++           existing: tuple[Binding, str | None] | None, replay_prefix: str | None) -> HistoryEntry:
+     row = store.sessions.get(sid)
+-    binding = journal.by_session(sid)
+-    if binding is not None:
++    binding, key = existing if existing is not None else (None, None)
++    replay = replay_prefix is not None and key is not None and key.startswith(replay_prefix)
++    if binding is not None and not replay:
+         thread = binding.thread_id
+         status = ('discord_origin' if thread and is_forum_import(sid)
+                   and matches_binding(row, journal.destination, thread) else 'already_bound')
+         return HistoryEntry(sid, status, thread_id=thread, binding_phase=binding.phase.value)
++    if replay and (binding is None or binding.phase not in (Phase.PUBLISHING, Phase.ACTIVE)):
++        raise BridgeConflict('historical binding no longer eligible')
+     if row is None or not _verified_desktop(store, row, journal.destination):
+         return HistoryEntry(sid, 'not_eligible')
+     if stored_project_owner is None or stored_project_owner(store, sid) != journal.destination.project_id:
+@@ -138,7 +154,8 @@ def _entry(store: Persistence, journal: ForumBridge, sid: SessionId,
+     revision = store.messages.conversation_revision(sid)
+     rows = store.messages.read_transcript(sid, TranscriptRead(limit=_MAX_ROWS + 1))
+     if (revision != store.messages.conversation_revision(sid) or store.sessions.get(sid) != row
+-            or stored_project_owner(store, sid) != journal.destination.project_id or journal.by_session(sid) is not None):
++            or stored_project_owner(store, sid) != journal.destination.project_id
++            or not _verified_desktop(store, row, journal.destination)):
+         raise BridgeConflict('source changed during historical preview')
+     if len(rows) > _MAX_ROWS:
+         return HistoryEntry(sid, 'history_too_large', transcript_revision=revision.transcript_revision)
+@@ -174,17 +191,41 @@ async def _audience(journal: ForumBridge, reader: AudienceReader) -> tuple[str,
+     return tuple(sorted(set(observation.reader_ids)))
+ 
+ 
++async def current_audience(journal: ForumBridge, reader: AudienceReader) -> tuple[str, ...]:
++    """Fresh exact audience of the journal's destination right now.
++
++    Reused before enqueueing an approved selection and immediately before every
++    publication; any drift from the approved reader set is a revocation.
++    """
++    return await _audience(journal, reader)
++
++
+ def _read_entries(home: Path, path: Path, destination: Destination, ids: tuple[str, ...],
+-                  stored_project_owner: StoredProjectOwner | None) -> tuple[HistoryEntry, ...]:
++                  stored_project_owner: StoredProjectOwner | None,
++                  replay_prefix: str | None) -> tuple[tuple[HistoryEntry, ...], _BindingSnapshot]:
+     with open_persistence_reader(home) as store:
+         journal = ForumBridge(path, destination, read_only=True)
+-        return tuple(_entry(store, journal, SessionId(sid), stored_project_owner) for sid in ids)
++        snapshot = journal.history_snapshot(ids)
++        entries = tuple(_entry(store, journal, SessionId(sid), stored_project_owner, snapshot.get(sid), replay_prefix)
++                        for sid in ids)
++        if snapshot != journal.history_snapshot(ids):
++            raise BridgeConflict('binding changed during historical preview')
++        return entries, snapshot
+ 
+ 
+ async def preview_history(*, profile_home: Path, journal_path: Path, destination: Destination,
+                           session_ids: tuple[str, ...], audience_reader: AudienceReader,
+                           stored_project_owner: StoredProjectOwner | None = None) -> HistoryPreview:
+     """Review only explicitly selected sessions. Never create a journal or scan a transcript index."""
++    preview, _ = await _review_history(profile_home, journal_path, destination, session_ids, audience_reader,
++                                       stored_project_owner, None)
++    return preview
++
++
++async def _review_history(profile_home: Path, journal_path: Path, destination: Destination,
++                          session_ids: tuple[str, ...], audience_reader: AudienceReader,
++                          stored_project_owner: StoredProjectOwner | None,
++                          replay_prefix: str | None) -> tuple[HistoryPreview, _BindingSnapshot]:
+     if (not session_ids or len(session_ids) > _MAX_SESSIONS
+             or any(not isinstance(sid, str) or not sid or sid != sid.strip() for sid in session_ids)
+             or len(set(session_ids)) != len(session_ids)):
+@@ -197,12 +238,13 @@ async def preview_history(*, profile_home: Path, journal_path: Path, destination
+     await asyncio.to_thread(_verify_project, home, destination)
+     journal = await asyncio.to_thread(ForumBridge, path, destination, read_only=True)
+     readers = await _audience(journal, audience_reader)
+-    entries = await asyncio.to_thread(_read_entries, home, path, destination, ids, stored_project_owner)
++    entries, snapshot = await asyncio.to_thread(_read_entries, home, path, destination, ids,
++                                                stored_project_owner, replay_prefix)
+     if readers != await _audience(journal, audience_reader):
+         raise BridgeConflict('audience changed during historical preview')
+     await asyncio.to_thread(_verify_project, home, destination)
+     scope = [_VERSION, str(home), str(path), asdict(destination), readers, [asdict(entry) for entry in entries]]
+-    return HistoryPreview(_VERSION, destination, readers, entries, _digest(scope))
++    return HistoryPreview(_VERSION, destination, readers, entries, _digest(scope)), snapshot
+ 
+ 
+ async def approve_history(*, approved_fingerprint: str, profile_home: Path, journal_path: Path,
+@@ -211,11 +253,20 @@ async def approve_history(*, approved_fingerprint: str, profile_home: Path, jour
+     """Re-read the exact review scope; never install outbox work or dispatch."""
+     if not isinstance(approved_fingerprint, str) or not re.fullmatch(r'[0-9a-f]{64}', approved_fingerprint):
+         raise BridgeConflict('explicit historical preview fingerprint required')
+-    preview = await preview_history(profile_home=profile_home, journal_path=journal_path, destination=destination,
+-                                    session_ids=session_ids, audience_reader=audience_reader,
+-                                    stored_project_owner=stored_project_owner)
++    # Project only bindings made by this approval back to their pre-install state.
++    # The original fingerprint must still match fresh source, audience and all other bindings.
++    prefix = f'history-v2:{approved_fingerprint}:'
++    preview, snapshot = await _review_history(profile_home, journal_path, destination, session_ids, audience_reader,
++                                              stored_project_owner, prefix)
+     if preview.fingerprint != approved_fingerprint:
+         raise BridgeConflict('historical preview is stale; review a fresh preview')
+-    if not any(entry.status == 'candidate' for entry in preview.entries):
++    candidates = [entry for entry in preview.entries if entry.status == 'candidate']
++    if not candidates:
+         raise BridgeConflict('historical preview has no eligible Desktop content')
+-    return HistoryApproval(preview)
++    installed = {sid: key for sid, (_, key) in snapshot.items() if key is not None and key.startswith(prefix)}
++    if installed:
++        expected = {entry.session_id: _history_key(approved_fingerprint, entry.title, entry.parts)
++                    for entry in candidates if entry.title is not None}
++        if installed != expected:
++            raise BridgeConflict('historical installation or manifest is incomplete or changed')
++    return HistoryApproval(preview, tuple(snapshot.items()))
+diff --git a/plugins/platforms/discord/forum_bridge_ingress.py b/plugins/platforms/discord/forum_bridge_ingress.py
+index 1b72669ae3002b3c4516347b81ca51762780801b..1c0842839897bc0e9711bcbff2ae8e80b89806be 100644
+--- a/plugins/platforms/discord/forum_bridge_ingress.py
++++ b/plugins/platforms/discord/forum_bridge_ingress.py
+@@ -58,6 +58,7 @@ class Pilot:
+     starter_text_model_port: int | None = None
+     desktop_text_member_id: int | None = None
+     use_profile_text_models: bool = False
++    bounded_objectives: bool = False
+     _staging_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(4), init=False,
+                                               repr=False, compare=False)
+     _active_creates: set[int] = field(default_factory=set, init=False, repr=False, compare=False)
+@@ -70,7 +71,7 @@ class Pilot:
+             raise ValueError('discord.forum_pilot requires an explicit boolean enabled flag')
+         fields = {'guild_id', 'category_id', 'forum_id', 'role_id', 'project_id', 'primary'}
+         optional = {'desktop_outbound', 'queue_discord_starter', 'starter_text_model_port', 'desktop_text_member_id',
+-                    'use_profile_text_models'}
++                    'use_profile_text_models', 'bounded_objectives'}
+         if set(raw) - optional != fields | {'enabled'}:
+             raise ValueError('discord.forum_pilot requires exactly guild/category/forum/role IDs, a project ID and primary')
+         outbound = raw.get('desktop_outbound', False)
+@@ -87,6 +88,9 @@ class Pilot:
+         use_profile = raw.get('use_profile_text_models', False)
+         if type(use_profile) is not bool or (use_profile and not queue_starter):
+             raise ValueError('discord.forum_pilot.use_profile_text_models requires a boolean and queue_discord_starter')
++        bounded = raw.get('bounded_objectives', False)
++        if type(bounded) is not bool or (bounded and not (use_profile or model_port is not None)):
++            raise ValueError('discord.forum_pilot.bounded_objectives requires a boolean and the scoped text runtime')
+         desktop_member = raw.get('desktop_text_member_id')
+         if 'desktop_text_member_id' in raw:
+             member_id = str(desktop_member)
+@@ -101,7 +105,7 @@ class Pilot:
+             raise ValueError('discord.forum_pilot requires an immutable project ID and absolute primary')
+         destination = Destination(**ids, project_id=project_id, primary=primary)
+         return cls(destination, ForumScope(**{key: int(value) for key, value in ids.items()}),
+-                   outbound, queue_starter, model_port, desktop_member, use_profile)
++                   outbound, queue_starter, model_port, desktop_member, use_profile, bounded)
+ 
+     @property
+     def text_runtime_enabled(self):
 diff --git a/plugins/platforms/discord/forum_bridge_migration.py b/plugins/platforms/discord/forum_bridge_migration.py
 new file mode 100644
+index 0000000000000000000000000000000000000000..80c46a196934c3194ac94b2e6c1f51016f1905af
 --- /dev/null
 +++ b/plugins/platforms/discord/forum_bridge_migration.py
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,156 @@
 +"""Native entrypoint for explicit, audience-bound historical migration.
 +
 +Preview and approval stay read-only (``forum_bridge_history``); this module is
@@ -290,7 +583,7 @@ new file mode 100644
 +from persistence.core.identity import SessionId
 +from persistence_assembly import Persistence
 +
-+from .forum_bridge import BridgeConflict, Destination, DestinationCheck, ForumBridge, Part, State
++from .forum_bridge import BridgeConflict, Destination, DestinationCheck, ForumBridge, Kind, Operation, Part
 +from .forum_bridge_history import (
 +    _MAX_CHARS,
 +    _MAX_ROWS,
@@ -358,9 +651,8 @@ new file mode 100644
 +        raise BridgeConflict('approved audience changed before historical enqueue')
 +    manifests = _manifests(approval)
 +    selected = tuple(entry.session_id for entry in approval.preview.entries)
-+    snapshot = await asyncio.to_thread(journal.history_snapshot, selected)
 +    await asyncio.to_thread(journal.install_history, check, approval=approval.preview.fingerprint,
-+                            selected=selected, snapshot=snapshot, manifests=manifests)
++                            selected=selected, snapshot=dict(approval.binding_snapshot), manifests=manifests)
 +    return {sid: tuple(part.message_id for part in parts) for sid, (_, parts) in manifests.items()}
 +
 +
@@ -380,114 +672,228 @@ new file mode 100644
 +
 +    ``approved_fingerprint`` must be the fingerprint of a preview the operator
 +    actually reviewed; without it the run is preview-only and never enqueues or
-+    publishes. Publication revalidates the exact approved audience immediately
-+    before every Discord write; a revoked audience blocks and never submits.
++    publishes. Publication revalidates the exact approved scope immediately
++    before every Discord write; a revoked or stale approval never submits.
 +    """
-+    preview = await preview_history(profile_home=profile_home, journal_path=journal_path, destination=destination,
-+                                    session_ids=session_ids, audience_reader=audience_reader,
-+                                    stored_project_owner=stored_project_owner)
 +    if approved_fingerprint is None:
++        preview = await preview_history(profile_home=profile_home, journal_path=journal_path, destination=destination,
++                                        session_ids=session_ids, audience_reader=audience_reader,
++                                        stored_project_owner=stored_project_owner)
 +        return MigrationReport(preview, None, {}, ())
-+    approval = await approve_history(approved_fingerprint=approved_fingerprint, profile_home=profile_home,
++
++    async def reapprove(fingerprint: str) -> HistoryApproval:
++        return await approve_history(approved_fingerprint=fingerprint, profile_home=profile_home,
 +                                     journal_path=journal_path, destination=destination, session_ids=session_ids,
 +                                     audience_reader=audience_reader, stored_project_owner=stored_project_owner)
-+    journal = await asyncio.to_thread(ForumBridge, journal_path, destination)
-+    expected = approval.preview.reader_ids
 +
-+    async def still_approved(op) -> bool:
-+        return await current_audience(journal, audience_reader) == expected
++    approval = await reapprove(approved_fingerprint)
++    journal = await asyncio.to_thread(ForumBridge, journal_path, destination)
++    manifests = _manifests(approval)
++
++    async def still_approved(op: Operation) -> bool:
++        match = manifests.get(op.session_id)
++        if match is None:
++            return False
++        title, parts = match
++        if not ((op.kind is Kind.CREATE_THREAD and op.title == title)
++                or (op.kind is Kind.SEND and op.part in parts)):
++            return False
++        try:
++            fresh = await reapprove(approved_fingerprint)
++        except (BridgeConflict, TimeoutError):
++            return False
++        # Approval before installation is valid too; dispatch requires an installed binding.
++        return op.session_id in dict(fresh.binding_snapshot)
 +
 +    transport = ForumBridgeTransport(journal, client, timeout=timeout,
 +                                     history_approval=approval.preview.fingerprint, pre_submit=still_approved)
 +    check = await transport.check_destination()
++    # Do not enqueue an approval that became stale during the destination read.
++    approval = await reapprove(approved_fingerprint)
 +    enqueued = await enqueue_history(approval=approval, journal=journal, audience_reader=audience_reader, check=check)
 +    deliveries: list[Delivery] = []
 +    if publish:
++        selected = tuple(enqueued)
 +        max_rounds = _MAX_TOTAL_PARTS + _MAX_SESSIONS + 1
 +        for _ in range(max_rounds):
-+            pending = [op for op in await asyncio.to_thread(journal.open_work)
-+                       if op.historical and op.state is State.PENDING]
-+            if not pending:
-+                break
-+            batch = await transport.drain_history()
++            batch = await transport.drain_history(selected)
 +            deliveries.extend(batch)
-+            if any(delivery.outcome not in (Outcome.CONFIRMED, Outcome.SKIPPED) for delivery in batch):
++            if not batch or any(delivery.outcome not in (Outcome.CONFIRMED, Outcome.SKIPPED) for delivery in batch):
 +                break
-+    return MigrationReport(preview, approval, enqueued, tuple(deliveries))
-diff --git a/plugins/platforms/discord/HISTORICAL_MIGRATION.md b/plugins/platforms/discord/HISTORICAL_MIGRATION.md
-new file mode 100644
---- /dev/null
-+++ b/plugins/platforms/discord/HISTORICAL_MIGRATION.md
-@@ -0,0 +1,64 @@
-+# Historical migration (preview-only approval, then dispatchable publication)
++    return MigrationReport(approval.preview, approval, enqueued, tuple(deliveries))
+diff --git a/plugins/platforms/discord/forum_bridge_profile_model.py b/plugins/platforms/discord/forum_bridge_profile_model.py
+index bf52fbcdbaea914347cff3dbdf75764074423298..6f9adc8f08b4cc582534c734aeff88bc3bae8a58 100644
+--- a/plugins/platforms/discord/forum_bridge_profile_model.py
++++ b/plugins/platforms/discord/forum_bridge_profile_model.py
+@@ -430,7 +430,7 @@ async def _attempt(route, model, messages, config):
+     return checked_answer(_decode(body, route.mode, stream))
+ 
+ 
+-async def complete(home, messages, *, before_attempt=None):
++async def complete(home, messages, *, before_attempt=None, local_primary_only=False):
+     from agent.runtime_scope import bind_state, scope_for_profile
+     from agent.secret_scope import is_multiplex_active
+     from agent.session_client_env import client_env_scope
+@@ -461,6 +461,20 @@ async def complete(home, messages, *, before_attempt=None):
+ 
+     async with asyncio.timeout(45):
+         config, entries = await asyncio.to_thread(in_owner, _snapshot)
++        if local_primary_only:
++            # Bounded objectives cannot resolve or refresh provider credentials, contact a
++            # fallback, or invoke a custom named route. Require an explicit static local primary.
++            entry = entries[0]
++            base = entry.get('base_url')
++            if (before_attempt is None or entry['provider'] != 'custom' or not base
++                    or _url(base).hostname not in _LOOPBACK
++                    or entry.get('api_mode') not in (None, '', 'chat_completions')
++                    or any(entry.get(key) for key in ('api_key', 'key_env', 'api_key_env', 'openai_runtime'))):
++                raise ProfileModelError('objective_requires_static_loopback_primary')
++            await before_attempt()
++            require_owner()
++            route = _ResolvedRoute('custom', base.strip().rstrip('/'), 'chat_completions', 'no-key-required')
++            return await _attempt(route, entry['model'], messages, {})
+         for index, entry in enumerate(entries):
+             try:
+                 route = await asyncio.to_thread(in_owner, _resolve, config, entry, index == 0)
+diff --git a/plugins/platforms/discord/forum_bridge_text_turn.py b/plugins/platforms/discord/forum_bridge_text_turn.py
+index cb79f392a6f7913943e2b32080df1e688bb74b7b..c59e1dd38857798aac1ee9998b61a94722ef315d 100644
+--- a/plugins/platforms/discord/forum_bridge_text_turn.py
++++ b/plugins/platforms/discord/forum_bridge_text_turn.py
+@@ -24,6 +24,8 @@ logger = logging.getLogger(__name__)
+ _MODEL_PATH = '/discord-forum-pilot/v1/complete'
+ _RESULT = {'discord_forum_text_v1': True}
+ _CONTEXT_ROWS = 32  # At most 16 prior user/assistant pairs, 96k text characters plus the new input.
++_PLAN_PREFIX = ('Plan mode: respond with a proposed plan only. Do not carry out the request, '
++                'claim any action was taken, or request tool calls.\n\nRequest:\n')
+ 
+ 
+ def read_prefix(store, sid, expected):
+@@ -218,13 +220,21 @@ async def run_text_turn(pilot, adapter, authority, client, channel_id, receipt,
+             return False
+         claimed, prompt, context = selected
+         fence['generation'] = claimed.generation
++        member_id = prompt.member_id if desktop else prompt.sender_id
++        mode = await adapter.forum_thread_turn_mode(client, pilot, sid, channel_id, member_id)
++        # The mode is a turn-entry snapshot. Plan shares the same tool-free dispatcher and
++        # canonical settlement; only the model sees the instruction, not the user transcript.
++        model_input = _PLAN_PREFIX + prompt.text if mode == 'plan' else prompt.text
++        if mode is None or len(model_input) > 4000:
++            await asyncio.to_thread(store.admissions.settle, **fence, outcome='rejected')
++            return False
+         if desktop:
+             published_id = await pilot._serialize(authority, channel_id, publish_user)
+             if await asyncio.to_thread(conversation, prompt) != context:
+                 raise AuthorityRefusal('admission_conflict', field='forum_transcript')
+         try:
+             connector_fence()
+-            messages = [*context[1], {'role': 'user', 'content': prompt.text}]
++            messages = [*context[1], {'role': 'user', 'content': model_input}]
+             if pilot.use_profile_text_models:
+                 async def reauthorize_inference():
+                     connector_fence()
+@@ -234,6 +244,8 @@ async def run_text_turn(pilot, adapter, authority, client, channel_id, receipt,
+                 answer = await complete_profile_model(store.scope.profile_dir, messages,
+                                                       before_attempt=reauthorize_inference)
+             else:
++                if mode == 'plan' and await prove(claimed) != prompt:
++                    raise AuthorityRefusal('permission_denied', field='forum_connector')
+                 answer = await _complete(pilot.starter_text_model_port, messages)
+         except AuthorityRefusal:
+             await asyncio.to_thread(store.admissions.settle, **fence, outcome='rejected')
+diff --git a/plugins/platforms/discord/forum_bridge_transport.py b/plugins/platforms/discord/forum_bridge_transport.py
+index 2aefb8fe51b2b2b03cd7b05a7b9fe3eeadf5e122..2a880e2f084b54f65b338c66fca665ef1a518f8a 100644
+--- a/plugins/platforms/discord/forum_bridge_transport.py
++++ b/plugins/platforms/discord/forum_bridge_transport.py
+@@ -111,6 +111,13 @@ class AttachmentResolver(Protocol):
+     async def __call__(self, blob_ref: str, *, max_bytes: int) -> bytes | None: ...
+ 
+ 
++class PreSubmit(Protocol):
++    """Revalidate the exact approved scope after the claim and immediately before
++    every external publication. False means revoked: nothing may be submitted."""
 +
-+`forum_bridge_migration.run_migration` is the smallest native entrypoint for moving selected
-+historical Desktop chats into the single-project forum bridge. It runs offline against a fake
-+connector exactly as it runs against the live one: the caller supplies the audience reader and
-+the Discord client.
++    async def __call__(self, op: Operation) -> bool: ...
 +
-+Flow: `preview_history` (read-only) → operator reviews the fingerprint → `approve_history` with
-+that exact fingerprint → `enqueue_history` → `drain_history` publication. Without an explicit
-+`approved_fingerprint`, the run is preview-only: nothing is enqueued, published, or even bound.
 +
-+## Proven project ownership (no guessing old chats)
+ class Outcome(StrEnum):
+     CONFIRMED = "confirmed"
+     UNCERTAIN = "uncertain"
+@@ -161,10 +168,14 @@ class ForumBridgeTransport:
+         attachment_store: AttachmentStore | None = None,
+         upload_budget: int = MAX_UPLOAD_BYTES,
+         timeout: float = 30,
++        history_approval: str | None = None,
++        pre_submit: PreSubmit | None = None,
+     ) -> None:
+         bot_id = client.bot_id
+         if not _snowflake(bot_id) or type(upload_budget) is not int or upload_budget <= 0 or not 0 < timeout < float("inf"):
+             raise ValueError("expected a Discord bot ID, positive upload budget and finite timeout")
++        if history_approval is not None and not re.fullmatch(r"[0-9a-f]{64}", history_approval):
++            raise ValueError("history_approval must be a preview fingerprint")
+         self._bridge = bridge
+         self._client = client
+         self._bot_id = bot_id
+@@ -172,6 +183,8 @@ class ForumBridgeTransport:
+         self._attachment_store = attachment_store
+         self._upload_budget = min(upload_budget, MAX_UPLOAD_BYTES)
+         self._timeout = timeout
++        self._history_approval = history_approval
++        self._pre_submit = pre_submit
+ 
+     async def check_destination(self, *, rename=False) -> DestinationCheck:
+         """Resolve the configured category/forum by immutable IDs, never by name."""
+@@ -263,6 +276,22 @@ class ForumBridgeTransport:
+         deliveries = [await self._deliver(op) for op in self._bridge.open_work() if op.kind in _OUTBOUND_KINDS]
+         return tuple(deliveries)
+ 
++    async def drain_history(self, session_ids: tuple[str, ...] | None = None) -> tuple[Delivery, ...]:
++        """Visit one historical head per selected session; stop on unresolved work."""
++        if session_ids is None:
++            heads = self._bridge.open_work()
++        else:
++            heads = await asyncio.to_thread(lambda: tuple(self._bridge.head(sid) for sid in session_ids))
++        deliveries = []
++        for op in heads:
++            if op is None or not op.historical or op.kind not in _OUTBOUND_KINDS:
++                continue
++            delivery = await self._deliver(op)
++            deliveries.append(delivery)
++            if delivery.outcome not in (Outcome.CONFIRMED, Outcome.SKIPPED):
++                break
++        return tuple(deliveries)
 +
-+A session is eligible only when its frozen creation policy carries `desktop_project_id`, stamped
-+by the native creation authority at `session.create` time (`gateway/session_project_ownership.py`
-+`prove_desktop_project`) after proving the exact active, non-archived project whose canonical
-+primary is the session's explicit `cwd`. `forum_bridge_migration.stored_project_owner` reads that
-+field from the immutable receipt. Title, display name, cwd heuristics, message text, or a
-+matching sidebar folder are never used to assign a project.
-+
-+### Ineligible legacy sessions, and why
-+
-+Sessions committed by builds before native project ownership have no `desktop_project_id` in
-+their receipt, so they are always `no_exact_project_assignment` and are never previewed into a
-+manifest, enqueued, or read beyond the eligibility check. Concretely excluded:
-+
-+- **Legacy/unproven sessions** — no `desktop_project_id` in the frozen policy (older builds), or
-+  a value for a different project: no exact ownership proof, and ownership is never guessed.
-+- **Already-bound sessions** — `already_bound` (live publication) and `discord_origin` (imported
-+  thread): republishing them would duplicate an existing thread.
-+- **Not a verified Desktop chat** — `not_eligible`: non-`local`/`gui` source, not
-+  `created_source='desktop'`, archived/hidden, a parent or compression descendant, an implicit
-+  (non-explicit) cwd, or a missing `desktop_local` mark.
-+- **Oversized or non-text history** — `history_too_large` (>512 rows, or a message over 7200
-+  chars after redaction) and `no_plain_text` (tool rows, platform echoes, display metadata, empty
-+  text): only bounded plain `user`/`assistant` text migrates, in 888-char parts.
-+
-+Preview additionally requires a verified restricted forum and an exact, complete audience
-+(`reader_ids`); the audience is re-observed and must match the approved set before enqueue and
-+immediately before every publication. Any drift is a revocation: enqueue refuses, and a claimed
-+but unsubmitted historical operation is released back to `pending` with zero Discord writes.
-+
-+## Durability and bounds
-+
-+- Selection is explicit (1–50 exact session IDs); nothing is ever enumerated from a transcript
-+  index. Approval binds a versioned fingerprint over destination, audience, entries, and parts;
-+  a stale preview cannot be approved.
-+- `install_history` reserves the whole selection atomically under a `history-v2:{approval}:…`
-+  binding key. Re-running with the same approval reuses the same operation IDs — no duplicate
-+  threads or messages. A changed manifest under the same session refuses.
-+- `claim` on `history-v2:` work requires the exact approval fingerprint; `confirm` needs a
-+  scoped receipt with the operation marker. Uncertain writes are never retried; they reconcile
-+  by targeted read (`transport.reconcile`).
-+- Bounds: 50 sessions, 512 rows/session, 7200 chars/message, 888-char parts, ≤4608 parts per
-+  entry, ≤1024 parts per plan, 4000-char (UTF-16) Discord cap enforced at send time.
-+
-+## Offline verification
-+
-+`tests/plugins/platforms/discord/test_forum_bridge_migration.py` exercises the real temp Hermes
-+storage (`open_persistence` + `projects.db`) with a fake Discord client and a mutable fake
-+audience: end-to-end preview/approve/enqueue/publish, preview-only without a fingerprint,
-+audience revocation before enqueue and before publication (including claim gating and the
-+release-to-pending path), duplicate-free re-runs, and excluded no-project chats whose
-+transcripts are asserted never to be read.
+     async def dispatch_live(self, session_id, operation_ids, *, still_eligible) -> Outcome:
+         """Only this capture's own work; never sweep history or replay a prior uncertain write."""
+         for op_id in operation_ids:
+@@ -307,9 +336,21 @@ class ForumBridgeTransport:
+         except (DiscordCallError, TimeoutError):
+             return Delivery(op.operation_id, Outcome.BLOCKED, "could not prepare or validate Discord destination")
+ 
+-        claimed = await asyncio.to_thread(self._bridge.claim, op.operation_id, check=check)
++        try:
++            claimed = await asyncio.to_thread(self._bridge.claim, op.operation_id, check=check,
++                                              history_approval=self._history_approval)
++        except BridgeConflict as exc:
++            return Delivery(op.operation_id, Outcome.BLOCKED, str(exc))
+         if claimed is None:
+             return Delivery(op.operation_id, Outcome.SKIPPED, "operation was no longer claimable")
++        if self._pre_submit is not None and (
++            (op.kind, op.thread_id, op.title, op.part) != (claimed.kind, claimed.thread_id, claimed.title, claimed.part)
++            or not await self._pre_submit(claimed)
++        ):
++            # Nothing was submitted: a historical claim may safely return to pending.
++            if claimed.historical:
++                await asyncio.to_thread(self._bridge.release_unsubmitted_history, claimed.operation_id, claimed.attempt)
++            return Delivery(op.operation_id, Outcome.BLOCKED, "approval revoked before publication")
+         try:
+             async with asyncio.timeout(self._timeout):
+                 await self._submit(claimed, payload)
 diff --git a/tests/plugins/platforms/discord/test_forum_bridge_migration.py b/tests/plugins/platforms/discord/test_forum_bridge_migration.py
 new file mode 100644
+index 0000000000000000000000000000000000000000..d0fe7277f56d6d69cd49c993b1d9cc89a0f0816a
 --- /dev/null
 +++ b/tests/plugins/platforms/discord/test_forum_bridge_migration.py
-@@ -0,0 +1,361 @@
+@@ -0,0 +1,492 @@
 +"""Offline historical migration: real temp Hermes storage plus a fake Discord connector.
 +
 +The entrypoint under test (``forum_bridge_migration.run_migration``) must only
@@ -500,6 +906,7 @@ new file mode 100644
 +from contextlib import closing
 +from dataclasses import replace
 +from types import SimpleNamespace
++from typing import Any
 +
 +import pytest
 +
@@ -643,6 +1050,11 @@ new file mode 100644
 +def preview_opts(env, ids):
 +    return dict(profile_home=env.tmp_path, journal_path=env.journal.path, destination=env.destination,
 +                session_ids=ids, audience_reader=env.audience, stored_project_owner=stored_project_owner)
++
++
++def migration_opts(env, *ids) -> dict[str, Any]:
++    return dict(profile_home=env.tmp_path, journal_path=env.journal.path, destination=env.destination,
++                session_ids=ids, audience_reader=env.audience, client=env.discord)
 +
 +
 +@pytest.mark.asyncio
@@ -790,6 +1202,131 @@ new file mode 100644
 +
 +
 +@pytest.mark.asyncio
++@pytest.mark.parametrize('drift', ['source', 'audience', 'binding', 'outbox', 'selection', 'partial'])
++async def test_installed_approval_refuses_drift(env, drift):
++    sid = env.desktop('candidate')
++    other = env.desktop('other')
++    env.store.messages.append_batch(sid, [NewMessage('user', 'Approved text')])
++    if drift == 'partial':
++        env.store.messages.append_batch(other, [NewMessage('user', 'Also approved')])
++    opts = migration_opts(env, sid, other)
++    preview = await run_migration(**opts)
++    await run_migration(**opts, approved_fingerprint=preview.preview.fingerprint, publish=False)
++    if drift == 'source':
++        # Even a newly appended row that will never be rendered changes the approved source.
++        env.store.messages.append_batch(sid, [NewMessage('system', 'Not forwarded')])
++    elif drift == 'audience':
++        env.audience.readers = ('104',)
++    elif drift == 'binding':
++        env.journal.queue_live(DestinationCheck(env.destination, True, True, True, True, can_view=True),
++                               session_id=other, session_project_id=env.pid, parts=(Part('new', Content('live')),))
++    elif drift == 'outbox':
++        with closing(sqlite3.connect(env.journal.path)) as conn, conn:
++            conn.execute("UPDATE outbox SET payload = replace(payload, 'Approved text', 'Changed text') WHERE kind = 'send'")
++    elif drift == 'partial':
++        with closing(sqlite3.connect(env.journal.path)) as conn, conn:
++            conn.execute('DELETE FROM outbox WHERE session_id = ?', (other,))
++            conn.execute('DELETE FROM bindings WHERE session_id = ?', (other,))
++    else:
++        opts['session_ids'] = (sid,)
++    before = outbox_rows(env)
++    with pytest.raises(BridgeConflict):
++        await run_migration(**opts, approved_fingerprint=preview.preview.fingerprint)
++    assert outbox_rows(env) == before
++    assert env.discord.writes == []
++
++
++@pytest.mark.asyncio
++async def test_exact_retry_publishes_pending_work_but_not_an_unrelated_history(env):
++    sid = env.desktop('candidate')
++    other = env.desktop('unrelated')
++    env.store.messages.append_batch(sid, [NewMessage('user', 'Approved text')])
++    env.journal.start_publication(DestinationCheck(env.destination, True, True, True, True, can_view=True),
++                                  session_id=other, session_project_id=env.pid, title='Unrelated',
++                                  history=(Part('other', Content('Unapproved text')),))
++    opts = migration_opts(env, sid)
++    preview = await run_migration(**opts)
++    first = await run_migration(**opts, approved_fingerprint=preview.preview.fingerprint, publish=False)
++    second = await run_migration(**opts, approved_fingerprint=preview.preview.fingerprint)
++    assert second.approval == first.approval
++    assert [w[0] for w in env.discord.writes] == ['create', 'send']
++    assert env.journal.by_session(other).thread_id is None
++
++
++@pytest.mark.asyncio
++async def test_exact_retry_reports_ambiguous_write_without_resubmitting(env, monkeypatch):
++    sid = env.desktop('candidate')
++    env.store.messages.append_batch(sid, [NewMessage('user', 'Approved text')])
++    opts = migration_opts(env, sid)
++    preview = await run_migration(**opts)
++    create = env.discord.create_post
++
++    async def lose_receipt(*args, **kwargs):
++        await create(*args, **kwargs)
++        raise DiscordCallError('ambiguous')
++
++    monkeypatch.setattr(env.discord, 'create_post', lose_receipt)
++    first = await run_migration(**opts, approved_fingerprint=preview.preview.fingerprint)
++    before = outbox_rows(env)
++    second = await run_migration(**opts, approved_fingerprint=preview.preview.fingerprint)
++    ambiguous, = first.deliveries
++    replayed, = second.deliveries
++    assert replayed.operation_id == ambiguous.operation_id
++    assert replayed.outcome is ambiguous.outcome is Outcome.UNCERTAIN
++    assert outbox_rows(env) == before
++    assert [w[0] for w in env.discord.writes] == ['create']
++    transport = ForumBridgeTransport(env.journal, env.discord)
++    assert (await transport.reconcile(ambiguous.operation_id, remote_id=400)).outcome is Outcome.CONFIRMED
++    resumed = await run_migration(**opts, approved_fingerprint=preview.preview.fingerprint)
++    assert [delivery.outcome for delivery in resumed.deliveries] == [Outcome.CONFIRMED]
++    assert [w[0] for w in env.discord.writes] == ['create', 'send']
++
++
++@pytest.mark.asyncio
++async def test_content_change_during_destination_check_never_enqueues(env, monkeypatch):
++    sid = env.desktop('candidate')
++    env.store.messages.append_batch(sid, [NewMessage('user', 'Approved text')])
++    opts = migration_opts(env, sid)
++    preview = await run_migration(**opts)
++    fetch = env.discord.fetch_channel
++
++    async def mutate_then_fetch(channel_id):
++        if channel_id == int(env.destination.forum_id):
++            env.store.messages.append_batch(sid, [NewMessage('user', 'Not approved')])
++        return await fetch(channel_id)
++
++    monkeypatch.setattr(env.discord, 'fetch_channel', mutate_then_fetch)
++    with pytest.raises(BridgeConflict, match='historical preview is stale'):
++        await run_migration(**opts, approved_fingerprint=preview.preview.fingerprint)
++    assert outbox_rows(env) == [] and env.discord.writes == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('drift', ['source', 'audience'])
++async def test_drift_during_publication_blocks_the_next_write(env, monkeypatch, drift):
++    sid = env.desktop('candidate')
++    env.store.messages.append_batch(sid, [NewMessage('user', 'Approved text')])
++    opts = migration_opts(env, sid)
++    preview = await run_migration(**opts)
++    create = env.discord.create_post
++
++    async def change_scope(*args, **kwargs):
++        post = await create(*args, **kwargs)
++        if drift == 'source':
++            env.store.messages.append_batch(sid, [NewMessage('user', 'Drift')])
++        else:
++            env.audience.readers = ('104',)
++        return post
++
++    monkeypatch.setattr(env.discord, 'create_post', change_scope)
++    report = await run_migration(**opts, approved_fingerprint=preview.preview.fingerprint)
++    assert [delivery.outcome for delivery in report.deliveries] == [Outcome.CONFIRMED, Outcome.BLOCKED]
++    assert [w[0] for w in env.discord.writes] == ['create']
++    head = env.journal.head(sid)
++    assert head is not None and head.state is State.PENDING
++
++
++@pytest.mark.asyncio
 +async def test_no_project_chats_are_excluded_and_never_read(env, monkeypatch):
 +    sid = env.desktop('candidate')
 +    legacy = env.desktop('legacy', project=None)
@@ -849,223 +1386,3 @@ new file mode 100644
 +    assert not matches_project(tmp_path, pid, str(primary))
 +    with pytest.raises(AuthorityRefusal):
 +        prove_desktop_project(tmp_path, params, str(primary))
-diff --git a/plugins/platforms/discord/adapter.py b/plugins/platforms/discord/adapter.py
-index 086d1d6ea6183fd4ae2b0b969b9113e0d0be738c..19e934c72a3e74c1c486db401bab68282f066d22 100644
---- a/plugins/platforms/discord/adapter.py
-+++ b/plugins/platforms/discord/adapter.py
-@@ -1214,6 +1214,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
-         super().__init__(config, Platform.DISCORD)
-         from plugins.platforms.discord.forum_bridge_ingress import Pilot
-         self._forum_pilot = Pilot.parse((config.extra or {}).get('forum_pilot'))
-+        self._forum_thread_controls = None
-+        self._forum_interactions = MessageDeduplicator()
-         self._forum_publications = {}
-         self._client: Optional[commands.Bot] = None
-         # Last successful application_info() for self._client; cleared whenever the client is replaced.
-@@ -1480,6 +1482,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
-             self._last_dispatched_event_monotonic = None
-             adapter_self = self  # capture for closure
-             event_client = self._client
-+            self._forum_thread_controls = None
-             assert event_client is not None
-             project_forums_online = False
- 
-@@ -1835,6 +1838,71 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
-         pilot = getattr(self, '_forum_pilot', None)
-         return pilot is not None and pilot.isolates(channel, guild_id, channel_id)
- 
-+    def install_forum_thread_controls(self, bot, controls) -> bool:
-+        """Attach the project-thread panel to this client's restricted forum pilot only."""
-+        pilot = self._forum_pilot
-+        sdk = discord
-+        if (sdk is None or bot is None or bot is not self._client or self._disconnecting or pilot is None
-+                or not pilot.text_runtime_enabled or self._forum_thread_controls is not None
-+                or controls.adapter is not self or controls.pilot is not pilot or controls.runtime.bot is not bot):
-+            return False
-+
-+        async def on_thread_control(interaction):
-+            from .forum_bridge_auth import _is_id
-+
-+            if (self._client is not bot or self._forum_thread_controls is not mount
-+                    or self._forum_pilot is not pilot or self._disconnecting or not self._ready_event.is_set()
-+                    or interaction.type not in (sdk.InteractionType.component, sdk.InteractionType.modal_submit)
-+                    or interaction.guild_id != pilot.scope.guild_id
-+                    or bot.user is None or interaction.application_id != bot.application_id or interaction.response.is_done()
-+                    or not _is_id(interaction.id) or not _is_id(interaction.channel_id)):
-+                return
-+            channel, message = interaction.channel, interaction.message
-+            if (not isinstance(channel, sdk.Thread) or channel.id != interaction.channel_id
-+                    or channel.guild.id != pilot.scope.guild_id or channel.parent_id != pilot.scope.forum_id
-+                    or channel.type != sdk.ChannelType.public_thread or message is None
-+                    or message.channel.id != channel.id or message.author.id != bot.user.id
-+                    or message.webhook_id is not None or not message.flags.components_v2):
-+                return
-+            custom = interaction.data.get('custom_id') if isinstance(interaction.data, dict) else None
-+            if not isinstance(custom, str):
-+                return
-+            if interaction.type == sdk.InteractionType.modal_submit:
-+                if not pilot.bounded_objectives or not custom.startswith('dhm:v1:goal:'):
-+                    return
-+            elif not (custom.startswith(('dhm:v1:mode:', 'dhm:v1:refresh:', 'dhm:v1:details:')) or (
-+                    pilot.bounded_objectives and custom.startswith(
-+                        ('dhm:v1:start:', 'dhm:v1:pause:', 'dhm:v1:resume:', 'dhm:v1:stop:')))):
-+                return
-+            if self._forum_interactions.is_duplicate(str(interaction.id)):
-+                return
-+            # Fresh Discord authorization and canonical message/active binding proof live in the
-+            # panel. Its existing SQLite interaction claim is the durable dedupe for state changes.
-+            await controls.interact(interaction)
-+
-+        mount = (bot, controls)
-+        bot.add_listener(on_thread_control, 'on_interaction')
-+        self._forum_thread_controls = mount
-+        return True
-+
-+    async def forum_thread_turn_mode(self, client, pilot, sid, thread_id, member_id):
-+        """Read mode only at restricted turn entry, never from a generic chat handler."""
-+        if self._client is not client or self._forum_pilot is not pilot or self._disconnecting:
-+            return None
-+        mount = self._forum_thread_controls
-+        if mount is None:
-+            return 'chat'
-+        if mount[0] is not client or not self._ready_event.is_set():
-+            return None
-+        try:
-+            mode = await mount[1].prepare(sid, thread_id, member_id)
-+        except Exception as exc:  # health: allow BLE001 -- a panel failure must not silently become Chat.
-+            logger.warning('Discord forum thread controls could not verify mode (%s)', type(exc).__name__)
-+            return None
-+        if self._forum_thread_controls is mount and mode in ('chat', 'plan'):
-+            return mode
-+        return None
-+
-     def _forum_pilot_isolates_interaction(self, interaction):
-         return self._forum_pilot_isolates_channel(
-             getattr(interaction, 'channel', None), getattr(interaction, 'guild_id', None),
-@@ -2275,6 +2343,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
-     async def disconnect(self) -> None:
-         """Disconnect from Discord."""
-         self._disconnecting = True
-+        self._forum_thread_controls = None
-         if self._project_forums is not None:
-             await self._project_forums.stop()
-         # Cancel the liveness probe first so it can't fire a spurious fatal/reconnect mid-teardown.
-diff --git a/plugins/platforms/discord/forum_bridge_text_turn.py b/plugins/platforms/discord/forum_bridge_text_turn.py
-index cb79f392a6f7913943e2b32080df1e688bb74b7b..c59e1dd38857798aac1ee9998b61a94722ef315d 100644
---- a/plugins/platforms/discord/forum_bridge_text_turn.py
-+++ b/plugins/platforms/discord/forum_bridge_text_turn.py
-@@ -24,6 +24,8 @@ logger = logging.getLogger(__name__)
- _MODEL_PATH = '/discord-forum-pilot/v1/complete'
- _RESULT = {'discord_forum_text_v1': True}
- _CONTEXT_ROWS = 32  # At most 16 prior user/assistant pairs, 96k text characters plus the new input.
-+_PLAN_PREFIX = ('Plan mode: respond with a proposed plan only. Do not carry out the request, '
-+                'claim any action was taken, or request tool calls.\n\nRequest:\n')
- 
- 
- def read_prefix(store, sid, expected):
-@@ -218,13 +220,21 @@ async def run_text_turn(pilot, adapter, authority, client, channel_id, receipt,
-             return False
-         claimed, prompt, context = selected
-         fence['generation'] = claimed.generation
-+        member_id = prompt.member_id if desktop else prompt.sender_id
-+        mode = await adapter.forum_thread_turn_mode(client, pilot, sid, channel_id, member_id)
-+        # The mode is a turn-entry snapshot. Plan shares the same tool-free dispatcher and
-+        # canonical settlement; only the model sees the instruction, not the user transcript.
-+        model_input = _PLAN_PREFIX + prompt.text if mode == 'plan' else prompt.text
-+        if mode is None or len(model_input) > 4000:
-+            await asyncio.to_thread(store.admissions.settle, **fence, outcome='rejected')
-+            return False
-         if desktop:
-             published_id = await pilot._serialize(authority, channel_id, publish_user)
-             if await asyncio.to_thread(conversation, prompt) != context:
-                 raise AuthorityRefusal('admission_conflict', field='forum_transcript')
-         try:
-             connector_fence()
--            messages = [*context[1], {'role': 'user', 'content': prompt.text}]
-+            messages = [*context[1], {'role': 'user', 'content': model_input}]
-             if pilot.use_profile_text_models:
-                 async def reauthorize_inference():
-                     connector_fence()
-@@ -234,6 +244,8 @@ async def run_text_turn(pilot, adapter, authority, client, channel_id, receipt,
-                 answer = await complete_profile_model(store.scope.profile_dir, messages,
-                                                       before_attempt=reauthorize_inference)
-             else:
-+                if mode == 'plan' and await prove(claimed) != prompt:
-+                    raise AuthorityRefusal('permission_denied', field='forum_connector')
-                 answer = await _complete(pilot.starter_text_model_port, messages)
-         except AuthorityRefusal:
-             await asyncio.to_thread(store.admissions.settle, **fence, outcome='rejected')
-diff --git a/plugins/platforms/discord/forum_bridge_ingress.py b/plugins/platforms/discord/forum_bridge_ingress.py
-index 1b72669ae3002b3c4516347b81ca51762780801b..1c0842839897bc0e9711bcbff2ae8e80b89806be 100644
---- a/plugins/platforms/discord/forum_bridge_ingress.py
-+++ b/plugins/platforms/discord/forum_bridge_ingress.py
-@@ -58,6 +58,7 @@ class Pilot:
-     starter_text_model_port: int | None = None
-     desktop_text_member_id: int | None = None
-     use_profile_text_models: bool = False
-+    bounded_objectives: bool = False
-     _staging_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(4), init=False,
-                                               repr=False, compare=False)
-     _active_creates: set[int] = field(default_factory=set, init=False, repr=False, compare=False)
-@@ -70,7 +71,7 @@ class Pilot:
-             raise ValueError('discord.forum_pilot requires an explicit boolean enabled flag')
-         fields = {'guild_id', 'category_id', 'forum_id', 'role_id', 'project_id', 'primary'}
-         optional = {'desktop_outbound', 'queue_discord_starter', 'starter_text_model_port', 'desktop_text_member_id',
--                    'use_profile_text_models'}
-+                    'use_profile_text_models', 'bounded_objectives'}
-         if set(raw) - optional != fields | {'enabled'}:
-             raise ValueError('discord.forum_pilot requires exactly guild/category/forum/role IDs, a project ID and primary')
-         outbound = raw.get('desktop_outbound', False)
-@@ -87,6 +88,9 @@ class Pilot:
-         use_profile = raw.get('use_profile_text_models', False)
-         if type(use_profile) is not bool or (use_profile and not queue_starter):
-             raise ValueError('discord.forum_pilot.use_profile_text_models requires a boolean and queue_discord_starter')
-+        bounded = raw.get('bounded_objectives', False)
-+        if type(bounded) is not bool or (bounded and not (use_profile or model_port is not None)):
-+            raise ValueError('discord.forum_pilot.bounded_objectives requires a boolean and the scoped text runtime')
-         desktop_member = raw.get('desktop_text_member_id')
-         if 'desktop_text_member_id' in raw:
-             member_id = str(desktop_member)
-@@ -101,7 +105,7 @@ class Pilot:
-             raise ValueError('discord.forum_pilot requires an immutable project ID and absolute primary')
-         destination = Destination(**ids, project_id=project_id, primary=primary)
-         return cls(destination, ForumScope(**{key: int(value) for key, value in ids.items()}),
--                   outbound, queue_starter, model_port, desktop_member, use_profile)
-+                   outbound, queue_starter, model_port, desktop_member, use_profile, bounded)
- 
-     @property
-     def text_runtime_enabled(self):
-diff --git a/plugins/platforms/discord/forum_bridge_profile_model.py b/plugins/platforms/discord/forum_bridge_profile_model.py
-index bf52fbcdbaea914347cff3dbdf75764074423298..6f9adc8f08b4cc582534c734aeff88bc3bae8a58 100644
---- a/plugins/platforms/discord/forum_bridge_profile_model.py
-+++ b/plugins/platforms/discord/forum_bridge_profile_model.py
-@@ -430,7 +430,7 @@ async def _attempt(route, model, messages, config):
-     return checked_answer(_decode(body, route.mode, stream))
- 
- 
--async def complete(home, messages, *, before_attempt=None):
-+async def complete(home, messages, *, before_attempt=None, local_primary_only=False):
-     from agent.runtime_scope import bind_state, scope_for_profile
-     from agent.secret_scope import is_multiplex_active
-     from agent.session_client_env import client_env_scope
-@@ -461,6 +461,20 @@ async def complete(home, messages, *, before_attempt=None):
- 
-     async with asyncio.timeout(45):
-         config, entries = await asyncio.to_thread(in_owner, _snapshot)
-+        if local_primary_only:
-+            # Bounded objectives cannot resolve or refresh provider credentials, contact a
-+            # fallback, or invoke a custom named route. Require an explicit static local primary.
-+            entry = entries[0]
-+            base = entry.get('base_url')
-+            if (before_attempt is None or entry['provider'] != 'custom' or not base
-+                    or _url(base).hostname not in _LOOPBACK
-+                    or entry.get('api_mode') not in (None, '', 'chat_completions')
-+                    or any(entry.get(key) for key in ('api_key', 'key_env', 'api_key_env', 'openai_runtime'))):
-+                raise ProfileModelError('objective_requires_static_loopback_primary')
-+            await before_attempt()
-+            require_owner()
-+            route = _ResolvedRoute('custom', base.strip().rstrip('/'), 'chat_completions', 'no-key-required')
-+            return await _attempt(route, entry['model'], messages, {})
-         for index, entry in enumerate(entries):
-             try:
-                 route = await asyncio.to_thread(in_owner, _resolve, config, entry, index == 0)
