@@ -27,13 +27,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Verify pinned checksums
         run: cd compat && sha256sum -c SHA256SUMS
-      - name: Verify both patches apply to the pinned upstream base
+      - name: Verify all patches apply to the pinned upstream base
         run: |
           git init -q upstream
           git -C upstream remote add origin https://github.com/NousResearch/hermes-agent.git
           git -C upstream fetch --no-tags --depth=1 origin 8fc0374447313e276f6b9a2764bfc750190c966a
           git -C upstream checkout --quiet --detach FETCH_HEAD
-          for patch in "$PWD/compat/hermes-discord-forum.patch" "$PWD/compat/hermes-discord-forum-migration.patch"; do
+          for patch in "$PWD/compat/hermes-discord-forum.patch" "$PWD/compat/hermes-discord-forum-migration.patch" "$PWD/compat/hermes-discord-forum-subscriptions.patch"; do
             git -C upstream apply --check --whitespace=error "$patch"
             git -C upstream apply --whitespace=error "$patch"
           done

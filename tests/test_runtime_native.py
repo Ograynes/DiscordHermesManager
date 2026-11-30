@@ -39,10 +39,13 @@ if os.environ.get("DHM_TEST_NATIVE") == "1":
     from dhm_native_fixture.dhm_install.discord import DiscordAPI
     from dhm_native_fixture.dhm_install.provision import KANBAN_TAGS
     from dhm_native_fixture.dhm_panels import runtime
+    from dhm_native_fixture.dhm_panels.kanban_controls import CONFIRM, LEDGER, reserve
+    from dhm_native_fixture.dhm_panels.kanban_tasks import MANAGE_TASK
 
 
 GUILD, BOT, APP, OWNER, ROLE, CATEGORY, CONFIG, FORUM = range(10, 18)
 CONFIG_MESSAGE, KANBAN_THREAD, PROJECTS_MESSAGE, EXTENSIONS_MESSAGE = 30, 31, 32, 33
+CONFIRM_MESSAGE = 40
 NONCE = "1234567890abcdef12345678"
 BOARD = "private-project"
 TASK_STATE = "kanban-tasks.json"
@@ -158,6 +161,11 @@ class TaskREST:
         if tid not in self.posts:
             return 404, {}
         channel, starter = self.posts[tid]
+        if method == "PATCH" and parts[5:] == ["messages", tid]:
+            # Starter-message edit (installing the Manage status controls).
+            if not self.ignore_patch:
+                starter.update(payload)
+            return 200, starter
         if method == "PATCH":
             assert len(parts) == 5
             if not self.ignore_patch:
@@ -222,6 +230,8 @@ class RuntimeFixture(unittest.IsolatedAsyncioTestCase):
         self.category = self.channel(CATEGORY, "category", "Hermes", discord.ChannelType.category)
         self.guild.get_channel = {CONFIG: self.config, FORUM: self.forum, CATEGORY: self.category}.get
         self.guild.fetch_channel = AsyncMock(side_effect=self.guild.get_channel)
+        self.guild.fetch_roles = AsyncMock(return_value=[self.role])
+        self.guild.fetch_member = AsyncMock(side_effect=lambda uid: self.make_member(uid))
         self.rest = TaskREST(self.directory)
         self.guild.active_threads = AsyncMock(side_effect=lambda: self.rest.find(False))
         self.tag_ids = {name: 50 + i for i, name in enumerate(KANBAN_TAGS)}
@@ -302,12 +312,16 @@ class RuntimeFixture(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.005)
         await asyncio.wait_for(completed(), timeout=1)
 
-    def build_event(self, action, msg, *, has_role=True, user_id=100, **overrides):
+    def make_member(self, user_id=100, has_role=True):
         member = Mock(spec=discord.Member)
         member.id, member.guild, member.bot, member.pending = user_id, self.guild, False, False
         member.guild_permissions = discord.Permissions.none() if has_role else discord.Permissions.all()
         member.is_timed_out.return_value = False
         member.roles = [self.role] if has_role else [NS(id=GUILD, permissions=discord.Permissions.all())]
+        return member
+
+    def build_event(self, action, msg, *, has_role=True, user_id=100, **overrides):
+        member = self.make_member(user_id, has_role)
         response = NS(is_done=lambda: False, send_message=AsyncMock(), defer=AsyncMock(), send_modal=AsyncMock())
         event = dict(id=800, application_id=APP, guild_id=GUILD, channel=msg.channel,
                      channel_id=msg.channel.id, user=member, message=msg,
@@ -693,3 +707,126 @@ class NativeRuntimeTests(RuntimeFixture):
         self.assertEqual(receipts, [{"thread_id": tid, "status": "triage", "tag_id": str(self.tag_ids["triage"])}])
         with closing(connect_board(board=BOARD)) as conn:
             self.assertEqual(kb.get_task(conn, task).status, "ready")
+
+
+class NativeKanbanControlsTests(RuntimeFixture):
+    async def wait_for(self, predicate):
+        async with asyncio.timeout(3):
+            while not predicate():
+                await asyncio.sleep(0.005)
+
+    async def setup_synced_post(self, *, manage=True):
+        self.guild.me.guild_permissions = discord.Permissions(manage_threads=True)
+        self.bind_tasks(manage_tasks=manage)
+        task = self.make_task()
+        client = await self.connect()
+        await self.wait_for(lambda: len(self.receipts()) == 1 and all(self.receipts().values()))
+        return client, task, next(iter(self.receipts().values()))
+
+    def task_thread(self, tid):
+        thread = Mock(spec=discord.Thread)
+        thread.id, thread.guild, thread.parent_id = int(tid), self.guild, FORUM
+        thread.type = discord.ChannelType.public_thread
+        return thread
+
+    def task_message(self, tid, *, ephemeral=False, mid=None):
+        flags = discord.MessageFlags(components_v2=True, ephemeral=ephemeral)
+        return NS(id=int(tid) if mid is None else mid, channel=self.task_thread(tid), author=NS(id=BOT), flags=flags)
+
+    def manage_click(self, client, tid, *, interaction_id, message_id=CONFIRM_MESSAGE, **kwargs):
+        return self.click(client, MANAGE_TASK, self.task_message(tid), full=True, id=interaction_id,
+                          edit_original_response=AsyncMock(return_value=NS(id=message_id)), **kwargs)
+
+    def confirm_click(self, client, custom, tid, *, interaction_id, message_id=CONFIRM_MESSAGE, **kwargs):
+        return self.click(client, custom, self.task_message(tid, ephemeral=True, mid=message_id),
+                          id=interaction_id, **kwargs)
+
+    @staticmethod
+    def text_of(payload):
+        return payload["components"][0]["components"][0]["content"]
+
+    @staticmethod
+    def confirm_custom(payload):
+        return payload["components"][0]["components"][1]["components"][0]["custom_id"]
+
+    async def test_task_controls_block_unblock_readback_and_tag_sync(self):
+        with patch.object(runtime, "KANBAN_SYNC_SECONDS", 0.03):
+            client, task, receipt = await self.setup_synced_post()
+            self.assertTrue(receipt.get("controls"))
+            tid = receipt["thread_id"]
+            starter = self.rest.posts[tid][1]
+            self.assertEqual(starter["components"][0]["components"][1]["components"][0]["custom_id"], MANAGE_TASK)
+            # Manage status -> ephemeral Components V2 confirmation.
+            payload = await self.manage_click(client, tid, interaction_id=801)
+            self.assertIn("Current status: **ready**", self.text_of(payload))
+            confirm = self.confirm_custom(payload)
+            self.assertTrue(confirm.startswith(CONFIRM))
+            # Confirm -> bounded native transition, read back from the committed DB.
+            out = await self.confirm_click(client, confirm, tid, interaction_id=802)
+            self.assertIn("Confirmed in Hermes: **blocked**", out)
+            with closing(connect_board(board=BOARD)) as conn:
+                self.assertEqual(kb.get_task(conn, task).status, "blocked")
+            # The one-way sync mirrors the new native status onto the forum tag.
+            await self.wait_for(lambda: self.rest.posts[tid][0]["applied_tags"] == [str(self.tag_ids["blocked"])])
+            await self.wait_for(lambda: next(iter(self.receipts().values()))["status"] == "blocked")
+            # And back: blocked -> ready through the same flow.
+            payload = await self.manage_click(client, tid, interaction_id=803, message_id=CONFIRM_MESSAGE + 1)
+            self.assertIn("Current status: **blocked**", self.text_of(payload))
+            out = await self.confirm_click(client, self.confirm_custom(payload), tid,
+                                           interaction_id=804, message_id=CONFIRM_MESSAGE + 1)
+            self.assertIn("Confirmed in Hermes: **ready**", out)
+            with closing(connect_board(board=BOARD)) as conn:
+                self.assertEqual(kb.get_task(conn, task).status, "ready")
+            await self.wait_for(lambda: self.rest.posts[tid][0]["applied_tags"] == [str(self.tag_ids["ready"])])
+
+    async def test_task_controls_deny_stale_replay_and_role_drift(self):
+        with patch.object(runtime, "KANBAN_SYNC_SECONDS", 9999):
+            client, task, receipt = await self.setup_synced_post()
+            tid = receipt["thread_id"]
+            # No configured role on the interaction itself: denied.
+            payload = await self.manage_click(client, tid, interaction_id=811, has_role=False)
+            self.assertIn("unavailable", self.text_of(payload))
+            # Role revoked after the interaction snapshot: the fresh read denies it too.
+            self.guild.fetch_member = AsyncMock(return_value=self.make_member(100, has_role=False))
+            payload = await self.manage_click(client, tid, interaction_id=812)
+            self.assertIn("unavailable", self.text_of(payload))
+            self.guild.fetch_member = AsyncMock(side_effect=lambda uid: self.make_member(uid))
+            # A native change between Manage and Confirm makes the confirmation stale.
+            payload = await self.manage_click(client, tid, interaction_id=813)
+            confirm = self.confirm_custom(payload)
+            with closing(connect_board(board=BOARD)) as conn:
+                self.assertTrue(kb.block_task(conn, task, kind="needs_input"))
+            out = await self.confirm_click(client, confirm, tid, interaction_id=814)
+            self.assertIn("changed", out)
+            with closing(connect_board(board=BOARD)) as conn:
+                self.assertEqual(kb.get_task(conn, task).status, "blocked")
+                self.assertEqual(len([e for e in kb.list_events(conn, task) if e.kind == "blocked"]), 1)
+            # Replaying the same interaction is refused and mutates nothing more.
+            out = await self.confirm_click(client, confirm, tid, interaction_id=814)
+            self.assertIn("expired", out)
+            with closing(connect_board(board=BOARD)) as conn:
+                self.assertEqual(len([e for e in kb.list_events(conn, task) if e.kind == "blocked"]), 1)
+            # The durable ledger refuses a repeated interaction id outright.
+            ledger = self.directory / LEDGER
+            self.assertFalse(reserve(ledger, "814"))  # the stale attempt already reserved it durably
+            self.assertTrue(reserve(ledger, "999"))
+            self.assertFalse(reserve(ledger, "999"))
+
+    async def test_task_controls_require_manage_opt_in_and_install_on_existing_post(self):
+        with patch.object(runtime, "KANBAN_SYNC_SECONDS", 9999):
+            # Without manage_tasks the post syncs read-only and carries no controls.
+            client, task, receipt = await self.setup_synced_post(manage=False)
+            self.assertNotIn("controls", receipt)
+            tid = receipt["thread_id"]
+            self.assertEqual(len(self.rest.posts[tid][1]["components"][0]["components"]), 1)
+            payload = await self.manage_click(client, tid, interaction_id=821)
+            self.assertIn("unavailable", self.text_of(payload))
+            # Opting in installs the controls on the existing post at the next sync.
+            self.bind_tasks(manage_tasks=True)
+            await client.emit("on_ready")
+            await self.wait_for(lambda: next(iter(self.receipts().values())).get("controls") is True)
+            self.assertEqual(len(self.rest.posts[tid][1]["components"][0]["components"]), 2)
+            self.assertIn(("PATCH", f"/api/v10/channels/{tid}/messages/{tid}"),
+                          [(m, p) for m, p, _ in self.rest.requests])
+            payload = await self.manage_click(client, tid, interaction_id=822)
+            self.assertIn("Current status: **ready**", self.text_of(payload))

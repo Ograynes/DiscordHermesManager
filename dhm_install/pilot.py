@@ -21,6 +21,7 @@ BASE = "8fc0374447313e276f6b9a2764bfc750190c966a"
 UPSTREAM = "https://github.com/NousResearch/hermes-agent.git"
 PATCH = "hermes-discord-forum.patch"
 MIGRATION_PATCH = "hermes-discord-forum-migration.patch"
+SUBSCRIPTION_PATCH = "hermes-discord-forum-subscriptions.patch"
 UPSTREAM_LICENSE = "LICENSE.hermes-agent"
 CHECKSUMS = "SHA256SUMS"
 REPO = Path(__file__).resolve().parents[1]
@@ -160,12 +161,12 @@ def pinned_digests(directory: Path) -> dict[str, str]:
         require(re.fullmatch(r"[0-9a-f]{64}", digest) is not None and name, "Malformed SHA256SUMS entry.")
         require(name not in digests, "Duplicate SHA256SUMS entry.")
         digests[name] = digest
-    require({PATCH, MIGRATION_PATCH, UPSTREAM_LICENSE} <= set(digests),
-            "SHA256SUMS must pin both patches and the upstream license.")
+    require({PATCH, MIGRATION_PATCH, SUBSCRIPTION_PATCH, UPSTREAM_LICENSE} <= set(digests),
+            "SHA256SUMS must pin all three patches and the upstream license.")
     return digests
 
 
-def compatibility_inputs(bundle: Path | None) -> tuple[bytes, bytes, bytes, dict[str, str]]:
+def compatibility_inputs(bundle: Path | None) -> tuple[bytes, bytes, bytes, bytes, dict[str, str]]:
     # An explicit override must contain the same reviewed bytes; never fall back.
     try:
         directory = owned_path(bundle if bundle is not None else BUNDLED_COMPAT, directory=True)
@@ -174,16 +175,16 @@ def compatibility_inputs(bundle: Path | None) -> tuple[bytes, bytes, bytes, dict
             require(pinned_digests(directory) == digests,
                     "Compatibility checksum manifest differs from the bundled pins.")
         blobs: dict[str, bytes] = {}
-        for name in (PATCH, MIGRATION_PATCH, UPSTREAM_LICENSE):
+        for name in (PATCH, MIGRATION_PATCH, SUBSCRIPTION_PATCH, UPSTREAM_LICENSE):
             data = owned_path(directory / name).read_bytes()
             require(hashlib.sha256(data).hexdigest() == digests[name], f"{name} checksum does not match the pin.")
             blobs[name] = data
     except FileNotFoundError:
         raise SetupError("Compatibility inputs are missing; expected the pinned patches and upstream license.") from None
-    return blobs[PATCH], blobs[MIGRATION_PATCH], blobs[UPSTREAM_LICENSE], digests
+    return blobs[PATCH], blobs[MIGRATION_PATCH], blobs[SUBSCRIPTION_PATCH], blobs[UPSTREAM_LICENSE], digests
 
 
-def checkout_upstream(stage: Path, url: str, patch: bytes, migration: bytes, license_bytes: bytes, env: dict) -> Path:
+def checkout_upstream(stage: Path, url: str, patch: bytes, migration: bytes, subscription: bytes, license_bytes: bytes, env: dict) -> Path:
     source = stage / "hermes-agent"
     source.mkdir()
 
@@ -201,8 +202,8 @@ def checkout_upstream(stage: Path, url: str, patch: bytes, migration: bytes, lic
             "Expected the pinned, clean Hermes base checkout.")
     require((source / "LICENSE").read_bytes() == license_bytes, "The pinned checkout's upstream license differs.")
     options = ("--index", "--whitespace=error", "-")
-    # The migration delta applies after the bridge patch; both are pinned by SHA256SUMS.
-    for blob in (patch, migration):
+    # Ordered deltas: bridge, then migration, then subscriptions; all pinned by SHA256SUMS.
+    for blob in (patch, migration, subscription):
         git("apply", "--check", *options, data=blob.decode("utf-8"))
         git("apply", *options, data=blob.decode("utf-8"))
     git("diff", "--cached", "--check")
@@ -219,7 +220,7 @@ def install(args: argparse.Namespace, config: dict, scope_digest: str) -> None:
     actual_ref = command("git", "rev-parse", "HEAD", cwd=REPO, env=env, capture=True)
     status = command("git", "status", "--porcelain", "--untracked-files=all", cwd=REPO, env=env, capture=True)
     require(actual_ref == args.plugin_ref and not status, "Run from a clean plugin clone at the exact requested commit.")
-    patch, migration, license_bytes, digests = compatibility_inputs(args.bundle)
+    patch, migration, subscription, license_bytes, digests = compatibility_inputs(args.bundle)
     url = owned_path(args.upstream_mirror, directory=True).as_uri() if args.upstream_mirror is not None else UPSTREAM
     try:
         stage.mkdir(mode=0o700)  # Exclusive: no resume, overlay, or replacement of an existing profile.
@@ -229,7 +230,7 @@ def install(args: argparse.Namespace, config: dict, scope_digest: str) -> None:
         path.mkdir(mode=0o700)
     profile = Path(env["HERMES_HOME"])
     profile.mkdir(parents=True, mode=0o700)
-    source = checkout_upstream(stage, url, patch, migration, license_bytes, env)
+    source = checkout_upstream(stage, url, patch, migration, subscription, license_bytes, env)
     bootstrap_python = getattr(sys, "_base_executable", sys.executable)
     venv = stage / "venv"
     command(bootstrap_python, "-m", "pm.build_env", "--source", source, "--out", venv,
@@ -242,6 +243,7 @@ def install(args: argparse.Namespace, config: dict, scope_digest: str) -> None:
     (stage / "pilot-config.json").write_text(serialized(config), encoding="utf-8")
     (stage / "install-receipt.json").write_text(serialized({
         "hermes_base": BASE, "patch_sha256": digests[PATCH], "migration_patch_sha256": digests[MIGRATION_PATCH],
+        "subscription_patch_sha256": digests[SUBSCRIPTION_PATCH],
         "plugin_commit": actual_ref,
         "profile": str(args.profile), "config_sha256": hashlib.sha256(serialized(config).encode()).hexdigest(),
         "scope_sha256": scope_digest,
@@ -255,6 +257,7 @@ def dry_run(args: argparse.Namespace, config: dict, scope_digest: str) -> None:
     sums = pinned_digests(BUNDLED_COMPAT)
     require(receipt.get("hermes_base") == BASE and receipt.get("patch_sha256") == sums[PATCH]
             and receipt.get("migration_patch_sha256") == sums[MIGRATION_PATCH]
+            and receipt.get("subscription_patch_sha256") == sums[SUBSCRIPTION_PATCH]
             and receipt.get("profile") == str(args.profile) and receipt.get("scope_sha256") == scope_digest and
             preview == serialized(config).encode() and
             receipt.get("config_sha256") == hashlib.sha256(preview).hexdigest(),
@@ -274,7 +277,7 @@ def main() -> int:
         cmd.add_argument("--forum-id", required=True, help="Operator-selected project forum ID (not Kanban)")
         cmd.add_argument("--project-id", required=True, help="Exact active Hermes project ID in the source profile")
         if verb == "install":
-            cmd.add_argument("--bundle", type=Path, help="Directory containing byte-identical pinned patch and upstream license files (default: checkout's compat/)")
+            cmd.add_argument("--bundle", type=Path, help="Directory containing byte-identical pinned patch files and upstream license (default: checkout's compat/)")
             cmd.add_argument("--plugin-ref", required=True, help="Commit of this clean plugin clone")
             cmd.add_argument("--upstream-mirror", type=Path, help="Trusted local Git mirror of the pinned upstream base")
         else:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import hmac
 from hashlib import sha256
 import logging
@@ -13,12 +14,14 @@ import secrets
 from ..dhm_install.discord import API, CallError, SetupError, obj, snowflake
 from ..dhm_install.provision import KANBAN_TAGS
 from ..dhm_install.state import read, write
-from .components import V2, message
+from .components import PREFIX, V2, Button, Row, message
 from .kanban_source import approved_board, board_path, task_statuses
 from .modes import Scope
 
 log = logging.getLogger(__name__)
 TASK_STATE = "kanban-tasks.json"
+TASK_PREFIX = f"{PREFIX}task:"
+MANAGE_TASK = TASK_PREFIX + "manage"
 ARCHIVED = "archived"
 _PUBLIC_THREAD = 11
 
@@ -56,7 +59,8 @@ def _journal(path, identity):
         tag = receipt.get("tag_id")
         if (thread in seen or status not in (*KANBAN_TAGS, ARCHIVED) or "tag_id" not in receipt
                 or (status == ARCHIVED and tag is not None)
-                or type(receipt.get("needs_readback", False)) is not bool):
+                or type(receipt.get("needs_readback", False)) is not bool
+                or type(receipt.get("controls", False)) is not bool):
             raise SetupError("Invalid Kanban task receipt")
         if status != ARCHIVED:
             snowflake(tag)
@@ -76,6 +80,66 @@ def _body(key):
     return f"## Hermes Kanban task\nReference: `{key}`\nThe forum tag shows the last synced status. Manage this task in Hermes."
 
 
+def _starter(key, controls):
+    if not controls:
+        return message(_body(key))
+    text = f"## Hermes Kanban task\nReference: `{key}`\nThe forum tag shows the last synced status."
+    row: Row = {"type": 1, "components": [task_button("Manage status", MANAGE_TASK)]}
+    return message(text, row)
+
+
+def task_button(label: str, custom: str) -> Button:
+    return {"type": 2, "style": 2, "label": label, "custom_id": custom, "disabled": False}
+
+
+def _starter_controls(children: object, key: str) -> bool:
+    if not isinstance(children, list) or not children or obj(children[0]).get("type") != 10:
+        raise SetupError("Invalid Kanban starter layout")
+    text = obj(children[0]).get("content")
+    if len(children) == 1 and text == _body(key):
+        return False
+    expected = _starter(key, True)["components"][0]["components"]
+    head, row = obj(expected[0]), obj(expected[1])
+    wanted = row.get("components")
+    if len(children) == 2 and text == head.get("content") and obj(children[1]).get("type") == 1:
+        buttons = obj(children[1]).get("components")
+        if (isinstance(buttons, list) and len(buttons) == 1
+                and isinstance(wanted, list) and len(wanted) == 1):
+            button, target = obj(buttons[0]), obj(wanted[0])
+            if all(button.get(field, False if field == "disabled" else None) == value
+                   for field, value in target.items()):
+                return True
+    raise SetupError("Kanban starter marker does not match its bound task")
+
+
+def task_identity(provision, nonce, slug, source):
+    return {"scope": provision, "installation": nonce, "board": slug,
+            "source": sha256(source.as_uri().encode()).hexdigest()}
+
+
+def task_binding(directory, identity, thread_id):
+    data = _journal(directory / TASK_STATE, identity)
+    for key, row in data["tasks"].items():
+        if row is not None and row["thread_id"] == thread_id and not row.get("needs_readback"):
+            return key, row["status"], row["tag_id"], data["salt"]
+    return None
+
+
+def task_id_for_key(source, key, salt):
+    matches = [task for task, _ in task_statuses(source) if _key(salt, task) == key]
+    if len(matches) != 1:
+        raise SetupError("Kanban post has no unique native task")
+    return matches[0]
+
+
+@dataclass(frozen=True)
+class Post:
+    archived: bool
+    locked: bool
+    tags: list[str]
+    controls: bool
+
+
 class TaskForum:
     """Discord wire boundary. The gateway supplies the fresh, scoped forum gate."""
 
@@ -90,9 +154,9 @@ class TaskForum:
     async def request(self, method, path, payload=None):
         return obj(await asyncio.to_thread(self.api.request, method, path, payload))
 
-    async def create(self, key, tag):
+    async def create(self, key, tag, *, controls=False):
         post = await self.request("POST", self.channel + "/threads", {
-            "name": _title(key), "applied_tags": [tag], "message": message(_body(key)),
+            "name": _title(key), "applied_tags": [tag], "message": _starter(key, controls),
         })
         thread_id = snowflake(post.get("id"))
         if obj(post.get("message")).get("id") != thread_id:
@@ -114,16 +178,13 @@ class TaskForum:
                 or not isinstance(components, list) or len(components) != 1
                 or obj(components[0]).get("type") != 17):
             raise SetupError("Invalid Kanban starter message")
-        children = components[0].get("components")
-        if (not isinstance(children, list) or len(children) != 1 or obj(children[0]).get("type") != 10
-                or children[0].get("content") != _body(key)):
-            raise SetupError("Kanban starter marker does not match its bound task")
+        controls = _starter_controls(components[0].get("components"), key)
         metadata = obj(thread.get("thread_metadata"))
         archived, locked = metadata.get("archived"), metadata.get("locked")
         tags = thread.get("applied_tags", [])
         if type(archived) is not bool or type(locked) is not bool or not isinstance(tags, list):
             raise SetupError("Missing Kanban forum thread metadata")
-        return archived, locked, [snowflake(tag) for tag in tags]
+        return Post(archived, locked, [snowflake(tag) for tag in tags], controls)
 
     async def pending_candidates(self, pending):
         guild, forum, _ = await self.authorize()
@@ -142,36 +203,40 @@ class TaskForum:
         return result
 
     async def reconcile_status(self, thread_id, key, status, tag, *, before_patch, created=False):
-        archived, locked, tags = await self.inspect(thread_id, key)
+        post = await self.inspect(thread_id, key)
 
-        def matches(archived, tags):
+        def matches(post):
             # An unchanged active status may be auto-archived by Discord. Only a
             # real status transition that needs retagging reopens an unlocked post.
-            return archived if status == ARCHIVED else tags == [tag]
+            return post.archived if status == ARCHIVED else post.tags == [tag]
 
-        if matches(archived, tags):
-            return True
-        if locked or created:
-            return False
+        if matches(post):
+            return post
+        if post.locked or created:
+            return None
         _, _, fresh = await self.authorize()
         if status != ARCHIVED and fresh[status] != tag:
             raise SetupError("Kanban status tags changed during reconciliation")
         payload = {"archived": True} if status == ARCHIVED else {"applied_tags": [tag], "archived": False}
         before_patch()
         await self.request("PATCH", f"/channels/{thread_id}", payload)
-        archived, _, tags = await self.inspect(thread_id, key)
-        return matches(archived, tags)
+        post = await self.inspect(thread_id, key)
+        return post if matches(post) else None
+
+    async def install_controls(self, thread_id, key):
+        payload = _starter(key, True)
+        await self.request("PATCH", f"/channels/{thread_id}/messages/{thread_id}", payload)
+        return (await self.inspect(thread_id, key)).controls
 
 
-async def reconcile(directory: Path, home: Path, provision, nonce, api: API, fetch_forum):
+async def reconcile(directory: Path, home: Path, provision, nonce, api: API, fetch_forum, *, guarded=False):
     """Run under the profile provisioning lock; never confirm from a POST/PATCH receipt."""
     scope = Scope(provision["guild_id"], provision["kanban_forum_id"])
     slug = approved_board(directory, scope, for_tasks=True)
     if slug is None or (source := await asyncio.to_thread(board_path, home, slug)) is None:
         return
     path = directory / TASK_STATE
-    identity = {"scope": provision, "installation": nonce, "board": slug,
-                "source": sha256(source.as_uri().encode()).hexdigest()}
+    identity = task_identity(provision, nonce, slug, source)
     data = _journal(path, identity)
     tasks = data["tasks"]
     bound_threads = {row["thread_id"] for row in tasks.values() if row is not None}
@@ -186,6 +251,9 @@ async def reconcile(directory: Path, home: Path, provision, nonce, api: API, fet
 
     remote = TaskForum(api, provision, authorize)
     _, _, tags = await authorize()
+    def write_enabled():
+        return guarded and approved_board(directory, scope, for_write=True) == slug
+
     candidates = None
     for task_id, status in rows:
         key = _key(data["salt"], task_id)
@@ -194,7 +262,8 @@ async def reconcile(directory: Path, home: Path, provision, nonce, api: API, fet
         tag = tags.get(status)
         current = tasks.get(key)
         if (current is not None and not current.get("needs_readback")
-                and current["status"] == status and current["tag_id"] == tag):
+                and current["status"] == status and current["tag_id"] == tag
+                and (not write_enabled() or current.get("controls") or status == ARCHIVED)):
             continue
         created = False
         if current is not None:
@@ -215,7 +284,7 @@ async def reconcile(directory: Path, home: Path, provision, nonce, api: API, fet
             tasks[key] = None
             write(path, data)  # Durable before any network attempt; never a blind retry.
             try:
-                thread_id = await remote.create(key, tag)
+                thread_id = await remote.create(key, tag, controls=write_enabled())
             except CallError as exc:
                 if exc.rejected:
                     del tasks[key]  # An explicit Discord rejection proves no post was created.
@@ -233,10 +302,19 @@ async def reconcile(directory: Path, home: Path, provision, nonce, api: API, fet
                 write(path, data)
 
         try:
-            if await remote.reconcile_status(thread_id, key, status, tag, before_patch=before_patch, created=created):
-                tasks[key] = {"thread_id": thread_id, "status": status, "tag_id": tag}
+            post = await remote.reconcile_status(thread_id, key, status, tag, before_patch=before_patch, created=created)
+            if post is not None:
+                receipt = {"thread_id": thread_id, "status": status, "tag_id": tag}
+                if post.controls:
+                    receipt["controls"] = True
+                tasks[key] = receipt
                 write(path, data)
                 bound_threads.add(thread_id)
+                if not (post.controls or post.archived or post.locked or status == ARCHIVED) and write_enabled():
+                    await authorize()
+                    if write_enabled() and await remote.install_controls(thread_id, key):
+                        receipt["controls"] = True
+                        write(path, data)
             else:
                 log.warning("DiscordHermesManager could not confirm the requested Kanban post status")
         except SetupError as exc:

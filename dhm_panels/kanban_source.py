@@ -14,10 +14,11 @@ BOARD_BINDING = "kanban-board.json"
 _SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 
 
-def approved_board(directory: Path, scope: Scope, *, for_tasks=False) -> str | None:
+def approved_board(directory: Path, scope: Scope, *, for_tasks=False, for_write=False) -> str | None:
     binding = read(directory / BOARD_BINDING)
     if (binding is None or binding.get("guild_id") != scope.guild_id or binding.get("forum_id") != scope.parent_id
-            or (for_tasks and binding.get("sync_tasks") is not True)):
+            or ((for_tasks or for_write) and binding.get("sync_tasks") is not True)
+            or (for_write and binding.get("manage_tasks") is not True)):
         return None
     slug = binding.get("board")
     if isinstance(slug, str) and _SLUG.fullmatch(slug) and slug != "default":

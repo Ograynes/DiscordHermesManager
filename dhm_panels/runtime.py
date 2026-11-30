@@ -17,8 +17,9 @@ from .config_controls import EDITOR_PREFIX, OPEN_CONFIG, ConfigControls
 from .extension_controls import EXTENSION_PREFIX, ExtensionControls, extensions_panel
 from .extension_inventory import ExtensionInventory
 from .hermes_views import HermesViews
+from .kanban_controls import KanbanControls
 from .kanban_source import approved_board
-from .kanban_tasks import reconcile
+from .kanban_tasks import TASK_PREFIX, reconcile
 from .model_settings import ModelSettings
 from .modes import Scope, snowflake
 from .profile_config import EditRefused
@@ -52,6 +53,7 @@ def wire_discord(bot, adapter, *, spawn_task):
         return
     runtime = DiscordPanels(bot, discord, get_hermes_home(), plugin_data_dir(PLUGIN_NAME),
                             project_rollout=(adapter.config.extra or {}).get("project_forums"))
+    runtime.kanban_controls = KanbanControls(runtime, _installation)
     bot.add_listener(runtime.on_interaction, "on_interaction")
     bot.add_listener(runtime.mount, "on_ready")
     # Project-thread controls need a patched-adapter seam; stock gateways stay fail-closed.
@@ -153,6 +155,7 @@ class DiscordPanels:
         self.project_controls = ProjectControls(self, project_rollout)
         self.extension_controls = ExtensionControls(self, ExtensionInventory(home, directory))
         self.thread_controls: ThreadControls | None = None
+        self.kanban_controls: KanbanControls | None = None
         self.mentions = discord.AllowedMentions.none()
         self.mount_lock = asyncio.Lock()
         self.task_api: API | None = None
@@ -260,7 +263,8 @@ class DiscordPanels:
                     return guild, forum
 
                 with locked(self.directory):
-                    await reconcile(self.directory, self.home, provision, journal["nonce"], self.task_api, fetch_forum)
+                    await reconcile(self.directory, self.home, provision, journal["nonce"], self.task_api, fetch_forum,
+                                    guarded=True)
             except (SetupError, OSError, ImportError, AttributeError, sqlite3.Error, self.discord.DiscordException):
                 log.warning("DiscordHermesManager could not sync Kanban task cards; check board, private forum and state")
 
@@ -402,7 +406,7 @@ class DiscordPanels:
     async def reply_to_deferred(self, interaction, reply):
         view = _layout(self.discord, reply["data"])
         try:
-            await interaction.edit_original_response(view=view, allowed_mentions=self.mentions)
+            return await interaction.edit_original_response(view=view, allowed_mentions=self.mentions)
         except self.discord.HTTPException:
             log.warning("DiscordHermesManager could not deliver a private panel result")
         finally:
@@ -458,6 +462,10 @@ class DiscordPanels:
             elif custom.startswith(EDITOR_PREFIX):
                 if await self._edit_config(interaction):
                     return
+            elif custom.startswith(TASK_PREFIX) and self.kanban_controls is not None:
+                # Task-post controls defer and answer privately themselves.
+                await self.kanban_controls.handle(interaction, custom)
+                return
             else:
                 prepared = self._prepare(interaction)
                 if prepared is not None:
