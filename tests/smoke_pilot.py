@@ -14,7 +14,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from dhm_install.discord import DiscordAPI
-from dhm_install.pilot import BASE, PATCH, MIGRATION_PATCH, UPSTREAM, UPSTREAM_LICENSE, CHECKSUMS, checked_env, pinned_digests
+from dhm_install.pilot import BASE, PATCH, MIGRATION_PATCH, SUBSCRIPTION_PATCH, UPSTREAM, UPSTREAM_LICENSE, CHECKSUMS, checked_env, pinned_digests
 from dhm_install.provision import setup
 from test_provision_http import Fixture, GUILD, TOKEN
 
@@ -106,11 +106,14 @@ def main():
         shutil.copyfile(clone / "compat" / PATCH, bad_bundle / PATCH)
         (bad_bundle / MIGRATION_PATCH).write_text("not the pinned migration patch")
         refused(*bundle_override, message="hermes-discord-forum-migration.patch checksum does not match the pin")
-        sums = bad_bundle / CHECKSUMS
-        replacement = hashlib.sha256((bad_bundle / MIGRATION_PATCH).read_bytes()).hexdigest()
-        sums.write_text(sums.read_text().replace(digests[MIGRATION_PATCH], replacement))
-        refused(*bundle_override, message="checksum manifest differs from the bundled pins")
         shutil.copyfile(clone / "compat" / MIGRATION_PATCH, bad_bundle / MIGRATION_PATCH)
+        (bad_bundle / SUBSCRIPTION_PATCH).write_text("not the pinned subscriptions patch")
+        refused(*bundle_override, message="hermes-discord-forum-subscriptions.patch checksum does not match the pin")
+        sums = bad_bundle / CHECKSUMS
+        replacement = hashlib.sha256((bad_bundle / SUBSCRIPTION_PATCH).read_bytes()).hexdigest()
+        sums.write_text(sums.read_text().replace(digests[SUBSCRIPTION_PATCH], replacement))
+        refused(*bundle_override, message="checksum manifest differs from the bundled pins")
+        shutil.copyfile(clone / "compat" / SUBSCRIPTION_PATCH, bad_bundle / SUBSCRIPTION_PATCH)
         shutil.copyfile(clone / "compat" / CHECKSUMS, sums)
         refused(*pin, "--bundle", "compat", message="canonical paths")
         refused(*pin, "--upstream-mirror", "mirror", message="canonical paths")
@@ -125,7 +128,7 @@ def main():
         cli("install", *install_args)
         source = stage / "hermes-agent"
         assert run("git", "rev-parse", "HEAD", cwd=source, capture=True).stdout.strip() == BASE
-        # Independently apply both pinned patches to a fresh BASE checkout and
+        # Independently apply all pinned patches to a fresh BASE checkout and
         # compare tree hashes: the staged source must be exactly the pinned bridge.
         verify = root / "verify"
         verify.mkdir()
@@ -134,7 +137,7 @@ def main():
         upstream = args.upstream_mirror.as_uri() if args.upstream_mirror else UPSTREAM
         run("git", "fetch", "--no-tags", "--depth=1", upstream, BASE, cwd=verify, env=env)
         run("git", "checkout", "--quiet", "--detach", "FETCH_HEAD", cwd=verify, env=env)
-        for name in (PATCH, MIGRATION_PATCH):
+        for name in (PATCH, MIGRATION_PATCH, SUBSCRIPTION_PATCH):
             run("git", "apply", "--index", "--whitespace=error", str(clone / "compat" / name), cwd=verify, env=env)
         staged_tree = run("git", "write-tree", cwd=source, capture=True).stdout.strip()
         verify_tree = run("git", "write-tree", cwd=verify, capture=True).stdout.strip()
@@ -143,7 +146,7 @@ def main():
         installed = stage / "home/.hermes/profiles/pilot"
         installed_plugin = installed / "plugins/discord-hermes-manager"
         assert (installed_plugin / "plugin.yaml").is_file()
-        for name in (PATCH, MIGRATION_PATCH, UPSTREAM_LICENSE, CHECKSUMS):
+        for name in (PATCH, MIGRATION_PATCH, SUBSCRIPTION_PATCH, UPSTREAM_LICENSE, CHECKSUMS):
             assert (installed_plugin / "compat" / name).read_bytes() == (clone / "compat" / name).read_bytes()
         record = json.loads((installed / "plugins/.install-metadata.json").read_text())["discord-hermes-manager"]
         assert record["pinned"] is True and record["revision"] == ref
@@ -161,7 +164,8 @@ def main():
         receipt = json.loads((stage / "install-receipt.json").read_text())
         assert (receipt["plugin_commit"] == ref and receipt["hermes_base"] == BASE
                 and receipt["patch_sha256"] == digests[PATCH]
-                and receipt["migration_patch_sha256"] == digests[MIGRATION_PATCH])
+                and receipt["migration_patch_sha256"] == digests[MIGRATION_PATCH]
+                and receipt["subscription_patch_sha256"] == digests[SUBSCRIPTION_PATCH])
         result = cli("config", "--dry-run", capture=True)
         preview = stage / "pilot-config.json"
         assert result.stdout == preview.read_text()
@@ -177,7 +181,7 @@ def main():
         assert drifted.returncode == 1 and "profile mapping differs" in drifted.stderr and not drifted.stdout
         assert inventory(profile) == original
         assert len(fixture.posts) == 4
-        print("PASS: clean native CLI install, exact pinned bridge+migration, disabled dry run, fail-closed preflight, unchanged source profile")
+        print("PASS: clean native CLI install, exact pinned bridge+migration+subscriptions, disabled dry run, fail-closed preflight, unchanged source profile")
 
 
 if __name__ == "__main__":

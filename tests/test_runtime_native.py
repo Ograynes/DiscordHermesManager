@@ -353,6 +353,21 @@ class RuntimeFixture(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["allowed_mentions"], {"parse": []})
         return payload if full else rendered(reply)
 
+    def bind_tasks(self, **overrides):
+        dump(self.directory / "kanban-board.json", {"guild_id": str(GUILD), "forum_id": str(FORUM),
+                                                    "board": BOARD, "sync_tasks": True, **overrides})
+
+    def make_task(self, board=BOARD, **kwargs):
+        if board != kb.DEFAULT_BOARD and not kb.board_exists(board):
+            kb.create_board(board)
+        with closing(connect_board(board=board)) as conn:
+            return kb.create_task(conn, title="private title @everyone", body="secret-body with <@42>",
+                                  board=board, **kwargs)
+
+    def receipts(self):
+        path = self.directory / TASK_STATE
+        return json.loads(path.read_text())["tasks"] if path.exists() else {}
+
 
 class NativeRuntimeTests(RuntimeFixture):
     async def test_real_registration_connect_publish_and_restart(self):
@@ -554,21 +569,6 @@ class NativeRuntimeTests(RuntimeFixture):
         self.assertIn("Data only", body)
         with projects_db.connect_closing(self.home / "projects.db") as conn:
             self.assertEqual([p.slug for p in projects_db.list_projects(conn)], ["alpha", "beta"])
-
-    def bind_tasks(self, **overrides):
-        dump(self.directory / "kanban-board.json", {"guild_id": str(GUILD), "forum_id": str(FORUM),
-                                                    "board": BOARD, "sync_tasks": True, **overrides})
-
-    def make_task(self, board=BOARD, **kwargs):
-        if board != kb.DEFAULT_BOARD and not kb.board_exists(board):
-            kb.create_board(board)
-        with closing(connect_board(board=board)) as conn:
-            return kb.create_task(conn, title="private title @everyone", body="secret-body with <@42>",
-                                  board=board, **kwargs)
-
-    def receipts(self):
-        path = self.directory / TASK_STATE
-        return json.loads(path.read_text())["tasks"] if path.exists() else {}
 
     async def test_task_cards_sync_on_startup_and_poll_with_native_status(self):
         self.guild.me.guild_permissions = discord.Permissions(manage_threads=True)
