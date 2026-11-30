@@ -16,6 +16,7 @@ from ..dhm_install.provision import CHANNEL_ACCESS, VIEW_CHANNEL
 from .components import PREFIX, Action, EventKind, EventResult, PublicEvent, notice, thread_panel
 from .modes import Block, PlanInput, PolicyError, RunPolicy, Scope, ThreadStore, snowflake
 from .objective import GOAL_PREFIX, PLAN_INSTRUCTION, ObjectiveLedger, Operation, PlanEvidence
+from .objective_documents import DocumentChanged, DocumentOperation, DocumentRequest, ProjectDocuments
 from .routes import Binding, PanelRouter, Surface
 
 log = logging.getLogger(__name__)
@@ -155,7 +156,8 @@ class ThreadControls:
         self.installation, self.layout = installation, layout
         self.store = Store(runtime.directory / THREAD_STATE)
         self.planner = RestrictedTextPlanner(pilot, runtime.home)
-        self.objectives = ObjectiveLedger(self.store)
+        self.documents = ProjectDocuments(runtime.directory)
+        self.objectives = ObjectiveLedger(self.store, self.documents)
         self.lanes = tuple(asyncio.Lock() for _ in range(16))
 
     def objective_granted(self, scope):
@@ -475,9 +477,9 @@ class ThreadControls:
             view.stop()
         return True
 
-    async def _authorize_objective(self, attempt, canonical, operation: Operation):
+    async def _authorize_objective(self, attempt, canonical, operation: Operation | DocumentRequest):
         scope, obj = attempt.scope, attempt.objective
-        if (operation not in (Operation.DRAFT_PLAN, Operation.RECORD_EVIDENCE)
+        if (not isinstance(operation, (Operation, DocumentRequest))
                 or not self.objective_granted(scope) or not self.objectives.current(attempt)):
             raise ObjectiveDenied
         try:
@@ -496,10 +498,15 @@ class ThreadControls:
             raise ObjectiveDenied from exc
         if not self.objective_granted(scope) or not self.objectives.current(attempt):
             raise ObjectiveDenied
+        if isinstance(operation, DocumentRequest) and not await asyncio.to_thread(
+                self.objectives.document_authorized, attempt, operation):
+            raise ObjectiveDenied
 
     async def _run_objective(self, attempt, canonical):
         obj = attempt.objective
         lane = self.lanes[int(attempt.scope.channel_id) % len(self.lanes)]
+        if request := DocumentRequest.parse(obj.goal):
+            return await self._run_document(attempt, canonical, lane, request)
         called = False
 
         async def before_attempt():
@@ -528,9 +535,42 @@ class ThreadControls:
                 result = PlanEvidence.from_model(answer) if called else Block.MODEL_UNAVAILABLE
             except (ValueError, RecursionError):
                 result = Block.INVALID_PLAN
+        return await self._finish_objective(attempt, canonical, lane, Operation.RECORD_EVIDENCE, result,
+            "Plan draft recorded and verified. Open Details to read it. No plan steps were executed.")
+
+    async def _run_document(self, attempt, canonical, lane, request):
+        def inspect(*, verify, previous=None):
+            if (not self.objectives.document_authorized(attempt, request)
+                    or not self.objective_granted(attempt.scope) or not self.objectives.current(attempt)):
+                raise ObjectiveDenied
+            if verify:
+                return self.documents.verify(attempt.scope, request, attempt.objective.document_pin, previous)
+            return self.documents.observe(attempt.scope, request)
+
+        try:
+            previous = None
+            if request.operation is DocumentOperation.READ:
+                async with lane:
+                    await self._authorize_objective(attempt, canonical, request)
+                previous = await asyncio.to_thread(inspect, verify=False)
+            async with lane:
+                await self._authorize_objective(attempt, canonical, request)
+            result = await asyncio.to_thread(inspect, verify=True, previous=previous)
+        except ObjectiveDenied:
+            await asyncio.to_thread(self.objectives.settle, attempt, Block.DENIED)
+            return notice("No evidence was recorded because access or controls changed. Use Refresh.")
+        except DocumentChanged:
+            result = Block.DOCUMENT_MISMATCH
+        except (OSError, ValueError):
+            result = Block.DOCUMENT_UNAVAILABLE
+        return await self._finish_objective(attempt, canonical, lane, request, result,
+            "Document verified. Open Details for the recorded byte count and SHA-256.")
+
+    async def _finish_objective(self, attempt, canonical, lane, operation, result, success):
+        obj = attempt.objective
         async with lane:
             try:
-                await self._authorize_objective(attempt, canonical, Operation.RECORD_EVIDENCE)
+                await self._authorize_objective(attempt, canonical, operation)
             except ObjectiveDenied:
                 await asyncio.to_thread(self.objectives.settle, attempt, Block.DENIED)
                 return notice("No evidence was recorded because access or controls changed. Use Refresh.")
@@ -540,6 +580,7 @@ class ThreadControls:
             if not await self._edit_panel(int(obj.owner), attempt.scope, obj.session_id, canonical,
                                           thread_panel(state, True, restricted_text=True), objective=True):
                 return notice("The panel could not be updated because access changed. Use Refresh.")
-        if isinstance(result, Block):
-            return notice(f"Blocked: {result.value}. Use Refresh for status.")
-        return notice("Plan draft recorded and verified. Open Details to read it. No plan steps were executed.")
+        assert state.objective is not None
+        if block := state.objective.block:
+            return notice(f"Blocked: {block.label}. Use Refresh for status.")
+        return notice(success)

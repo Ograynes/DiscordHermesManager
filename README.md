@@ -29,7 +29,7 @@ Le mode est sélectionnable par fil avec un menu ; le choix reste après redéma
 - **Plan** : analyser et proposer des étapes ; ne pas modifier le projet ni exécuter des actions à effet de bord. Un passage explicite à l’exécution est requis.
 - **Objectif** : définir le résultat et les critères de réussite, exécuter les étapes autorisées, rendre la progression visible, puis vérifier le résultat ou signaler précisément le blocage. Boutons **Pause**, **Reprendre** et **Arrêter** ; aucune extension des permissions par le mode.
 
-Le [premier parcours Objectif](docs/runtime-panels.md#opt-in-to-bounded-objectif), désactivé par défaut, sait générer et enregistrer un brouillon de plan dans un fil projet autorisé. Le seul critère vérifiable est `plan.recorded` : aucune étape du plan n'est exécutée. Les autres objectifs restent bloqués, sans accès aux outils génériques ni au terminal.
+[Objectif](docs/runtime-panels.md#opt-in-to-bounded-objectif), désactivé par défaut, peut enregistrer un brouillon de plan (`plan.recorded`), lire un document non secret autorisé (`document.read`) ou vérifier son SHA-256 (`document.sha256`) dans un fil projet autorisé. L’opérateur accorde chaque opération documentaire localement ; seule la preuve de lecture ou de vérification est affichée en privé, jamais le contenu. Aucune étape de plan n’est exécutée et aucun accès aux outils génériques ou au terminal n’est accordé.
 
 ### Publication
 

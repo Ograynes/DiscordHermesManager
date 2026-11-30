@@ -208,7 +208,7 @@ class PanelRouter:
                         update = start(state, click.id, click.actor.user_id, *click.fields)
                         if self.objective is not None:
                             ledger, sid = self.objective
-                            update = ledger.arm(update, sid, click.id)
+                            update = ledger.arm(update, sid, click.id, scope=observed)
                     elif click.action == Action.MODE and click.mode is not None:
                         if self.restricted_text and click.mode == Mode.OBJECTIVE and self.objective is None:
                             raise PolicyError("This thread does not have an objective grant.")
@@ -218,7 +218,8 @@ class PanelRouter:
                             raise PolicyError("No objective backend is connected.")
                         if self.objective is not None:
                             ledger, sid = self.objective
-                            update = ledger.control(state, sid, click.actor.user_id, click.action.value, click.id)
+                            update = ledger.control(state, sid, click.actor.user_id, click.action.value, click.id,
+                                                    scope=observed)
                         elif self.restricted_text:
                             raise PolicyError("This thread does not have an objective grant.")
                         else:
@@ -251,6 +252,10 @@ class PanelRouter:
                     lines = [f"{i}. `{step}`" for i, step in enumerate(
                         (item.replace("`", "'").replace("@", "＠") for item in evidence), 1)]
                     text += "\n\n**Recorded plan draft — not executed**\n" + "\n".join(lines)
+                document = ledger.document_evidence(scope, sid, click.actor.user_id, click.revision)
+                if document:
+                    text += (f"\n\n**Verified document evidence** (`{document.operation.value}`)\n"
+                             f"{document.size} bytes · SHA-256 `{document.sha256}`")
             return notice(text)
         except Exception:
             return notice("The data source could not be read.")

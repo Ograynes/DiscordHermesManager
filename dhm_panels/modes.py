@@ -12,6 +12,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Protocol, TypeVar
 
+from .objective_documents import DocumentEvidence, DocumentOperation
 
 class Mode(str, Enum):
     CHAT = "chat"
@@ -38,6 +39,16 @@ class Block(str, Enum):
     INVALID_PLAN = "the model did not return a valid plan; no evidence was recorded"
     MODEL_UNAVAILABLE = "the restricted model request failed; no evidence was recorded"
     WORKER_REPLACED = "the worker was replaced; no inference or evidence will be retried automatically"
+    DOCUMENT_UNAVAILABLE = "the approved document could not be read safely"
+    DOCUMENT_MISMATCH = "the document did not match the approved SHA-256"
+
+    @property
+    def label(self) -> str:
+        if self is Block.UNSUPPORTED_GOAL:
+            return "use Plan: with a brief, or Read: or Verify: with an approved document ID"
+        if self is Block.UNSUPPORTED_CRITERION:
+            return "use exactly the criterion for the selected operation"
+        return self.value
 
 
 class PolicyError(Exception):
@@ -88,6 +99,8 @@ class Objective:
     attempt_id: str | None = None
     worker_id: str | None = None
     plan: tuple[str, ...] = ()
+    document_pin: str | None = None
+    document_evidence: DocumentEvidence | None = None
 
 
 @dataclass(frozen=True)
@@ -159,6 +172,9 @@ class Transaction:
             obj["criteria"] = tuple(obj["criteria"])
             obj["verified"] = tuple(obj["verified"])
             obj["plan"] = tuple(obj.get("plan", ()))
+            if evidence := obj.get("document_evidence"):
+                evidence["operation"] = DocumentOperation(evidence["operation"])
+                obj["document_evidence"] = DocumentEvidence(**evidence)
             obj["phase"] = Phase(obj["phase"])
             obj["block"] = Block(obj["block"]) if obj["block"] else None
         return ThreadState(Mode(data["mode"]), data["revision"], Objective(**obj) if obj else None,

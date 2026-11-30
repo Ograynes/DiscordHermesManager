@@ -1,5 +1,7 @@
 """Objective ledger and untrusted text schema, without the optional Hermes runtime."""
 
+import hashlib
+import json
 import sys
 import tempfile
 import types
@@ -13,6 +15,7 @@ if "dhm_plugin" not in sys.modules:
 
 from dhm_plugin.dhm_panels.modes import Block, Mode, Phase, PolicyError, Scope, ThreadState, ThreadStore, start
 from dhm_plugin.dhm_panels.objective import ObjectiveLedger, PlanEvidence
+from dhm_plugin.dhm_panels.objective_documents import DocumentChanged, DocumentRequest, ProjectDocuments
 
 
 class ObjectiveLedgerTests(unittest.TestCase):
@@ -64,3 +67,45 @@ class ObjectiveLedgerTests(unittest.TestCase):
                 PlanEvidence.from_model(text)
         self.assertEqual(PlanEvidence.from_model('{"steps":[" Read docs ", "Write summary"]}').steps,
                          ("Read docs", "Write summary"))
+
+
+class StagedDocumentTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        self.scope = Scope("101", "201", "301")
+        self.docs = ProjectDocuments(base)
+        directory = base / "objectif-docs" / self.scope.key
+        directory.mkdir(parents=True)
+        self.grant = directory / "guide.json"
+        self.file = directory / "guide.md"
+        body = b"# Approved guide\n"
+        self.file.write_bytes(body)
+        self.digest = hashlib.sha256(body).hexdigest()
+        self.manifest = {"owner_id": "501", "sha256": self.digest, "operations": ["document.sha256"]}
+        self.grant.write_text(json.dumps(self.manifest), encoding="utf-8")
+        self.request = DocumentRequest.parse("Verify: guide")
+        assert self.request is not None
+
+    def test_verify_does_not_require_read_grant_and_observes_current_bytes(self):
+        self.assertEqual(self.docs.pin(self.scope, "501", self.request), self.digest)
+        read = DocumentRequest.parse("Read: guide")
+        assert read is not None
+        self.assertIsNone(self.docs.pin(self.scope, "501", read))
+        self.assertEqual(self.docs.verify(self.scope, self.request, self.digest).sha256, self.digest)
+        self.file.write_bytes(b"# Updated guide\n")
+        with self.assertRaises(DocumentChanged):
+            self.docs.verify(self.scope, self.request, self.digest)
+
+    def test_malformed_or_untrusted_grants_fail_closed(self):
+        valid = json.dumps(self.manifest)
+        for raw in (valid[:-1] + ', "owner_id": "501"}',
+                    json.dumps({**self.manifest, "operations": ["document.sha256", "unknown"]}),
+                    json.dumps({**self.manifest, "sha256": self.digest.upper()})):
+            with self.subTest(raw=raw):
+                self.grant.write_text(raw, encoding="utf-8")
+                self.assertIsNone(self.docs.pin(self.scope, "501", self.request))
+        self.grant.write_text(valid, encoding="utf-8")
+        self.grant.chmod(0o660)
+        self.assertIsNone(self.docs.pin(self.scope, "501", self.request))

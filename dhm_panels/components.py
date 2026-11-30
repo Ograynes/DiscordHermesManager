@@ -149,7 +149,7 @@ def thread_panel(state: ThreadState, objective_available: bool, *, restricted_te
             text += f"\n**{obj.phase.value.title()}** · {len(obj.verified)}/{len(obj.criteria)} verified · {obj.steps} steps"
             if obj.block:
                 criterion = f" (criterion {obj.blocked_on + 1})" if obj.blocked_on is not None else ""
-                text += f"\n{obj.block.value.capitalize()}{criterion}."
+                text += f"\n{obj.block.label.capitalize()}{criterion}."
             if obj.pending:
                 text += "\nA step is pending."
         if not objective_available:
@@ -178,9 +178,9 @@ def thread_panel(state: ThreadState, objective_available: bool, *, restricted_te
 def objective_modal(revision: int, nonce: str) -> ModalCallback:
     return {"type": 9, "data": {"title": "Start an objective", "custom_id": f"{custom_id(Action.SUBMIT, revision)}:{nonce}",
                                 "components": [
-        {"type": 18, "label": "Goal", "description": "For a plan draft, enter Plan: followed by the brief.", "component": {
+        {"type": 18, "label": "Goal", "description": "Plan: <brief>, Read: <approved ID>, or Verify: <approved ID>.", "component": {
             "type": 4, "custom_id": "goal", "style": 2, "min_length": 1, "max_length": 400, "required": True}},
-        {"type": 18, "label": "Success criteria", "description": "Use plan.recorded to verify a stored draft.", "component": {
+        {"type": 18, "label": "Success criteria", "description": "Use plan.recorded, document.read, or document.sha256, respectively.", "component": {
             "type": 4, "custom_id": "criteria", "style": 2, "min_length": 1, "max_length": 1100, "required": True}},
     ]}}
 

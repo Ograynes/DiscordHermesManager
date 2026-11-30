@@ -7,13 +7,16 @@ Hermes + discord.py on PYTHONPATH and runs only with DHM_TEST_NATIVE=1.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import os
 import socket
 import sys
 import tempfile
+import threading
 import types
 import unittest
+from dataclasses import astuple
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -24,6 +27,7 @@ if "dhm_plugin" not in sys.modules:
 
 from dhm_plugin.dhm_panels.components import Action, EventKind, EventResult, PublicEvent, custom_id
 from dhm_plugin.dhm_panels.modes import Block, Mode, Phase, PlanInput, PolicyError, Scope
+from dhm_plugin.dhm_panels.objective_documents import MAX_DOCUMENT_BYTES
 from dhm_plugin.dhm_panels.routes import Binding, PanelRouter, Surface
 from dhm_plugin.dhm_panels.thread_controls import RestrictedTextPlanner, Store, ThreadControls
 
@@ -431,6 +435,181 @@ if os.environ.get("DHM_TEST_NATIVE") == "1":
             event.response.send_message.assert_not_awaited()
             event.edit_original_response.assert_awaited_once()
             return runtime_fixture.rendered(event.edit_original_response.call_args.kwargs)
+
+        def stage_document(self, *, owner="120", operations=("document.read", "document.sha256"), scope=None):
+            scope = scope or self.objective_scope
+            root = self.directory / "objectif-docs" / scope.key
+            root.mkdir(parents=True, exist_ok=True)
+            body = b"# Fixture release notes\nUnpublished example text.\n"
+            path = root / "release-notes.md"
+            path.write_bytes(body)
+            pin = hashlib.sha256(body).hexdigest()
+            grant = root / "release-notes.json"
+            dump(grant, {"owner_id": owner, "operations": list(operations), "sha256": pin})
+            return path, grant, body, pin
+
+        async def test_objectif_document_dispatch_and_private_cold_evidence(self):
+            await self.mount_objectif()
+            path, grant, body, pin = self.stage_document()
+            stale = self.objective_event(Action.DETAILS)
+            documents = self.adapter._forum_thread_controls[1].documents
+            with patch.object(documents, "observe", wraps=documents.observe) as observe:
+                submit = await self.open_objective("Read: release-notes", "document.read")
+                self.assertIn("Document verified", await self.deliver_objective(submit))
+                await self.client.emit("on_interaction", submit)
+                self.assertEqual(observe.call_count, 2)
+            obj = self.ledger.read(self.objective_scope).objective
+            self.assertEqual((obj.phase, obj.verified, obj.plan, astuple(obj.document_evidence)), (
+                Phase.COMPLETE, (0,), (), ("document.read", pin, len(body))))
+            self.assertNotIn(pin, runtime_fixture.rendered(self.panel.edit.call_args.kwargs))
+            self.assertNotIn(pin, await self.deliver_objective(stale))
+            other = NS(id=121, guild=self.guild, bot=False, system=False, pending=False, roles=[self.role],
+                       is_timed_out=lambda: False)
+            member_lookup = self.guild.fetch_member.side_effect
+            self.guild.fetch_member.side_effect = lambda uid: other if uid == other.id else member_lookup(uid)
+            other_click = self.objective_event(Action.DETAILS, override={"user": other})
+            self.assertNotIn(pin, await self.deliver_objective(other_click))
+
+            await self.adapter.disconnect()
+            self.client, self.adapter, self.authority = await self.connect()
+            details = await self.deliver_objective(self.objective_event(Action.DETAILS))
+            self.assertIn(f"{len(body)} bytes", details)
+            self.assertIn(pin, details)
+            self.assertNotIn("Unpublished example", details)
+            docs = self.adapter._forum_thread_controls[1].documents
+            with patch.object(docs, "observe", wraps=docs.observe) as observe:
+                submit = await self.open_objective("Verify: release-notes", "document.sha256")
+                self.assertIn("Document verified", await self.deliver_objective(submit))
+                observe.assert_called_once()
+            obj = self.ledger.read(self.objective_scope).objective
+            self.assertEqual(astuple(obj.document_evidence), ("document.sha256", pin, len(body)))
+            grant.unlink()
+            self.assertNotIn(pin, await self.deliver_objective(self.objective_event(Action.DETAILS)))
+            self.assertEqual(path.read_bytes(), body)
+            self.assertEqual(self.model_calls, [])
+            self.discord_rest.assert_awaited_once()
+            transcript = self.authority.persistence.messages.read_transcript(self.session)
+            self.assertEqual([row.content for row in transcript],
+                             ["fixture starter", "1. Review the authorized snapshot."])
+
+        async def test_objectif_document_requires_exact_grant_and_typed_criterion(self):
+            await self.mount_objectif()
+            documents = self.adapter._forum_thread_controls[1].documents
+            with patch.object(documents, "observe", wraps=documents.observe) as observe:
+                self.stage_document(scope=Scope(str(GUILD_I), str(PFORUM), str(PTHREAD + 1)))
+                await self.deliver_objective(await self.open_objective("Read: release-notes", "document.read"))
+                self.assertEqual(self.ledger.read(self.objective_scope).objective.block, Block.DENIED)
+                self.stage_document(owner="121")
+                await self.deliver_objective(await self.open_objective("Read: release-notes", "document.read"))
+                self.assertEqual(self.ledger.read(self.objective_scope).objective.block, Block.DENIED)
+                self.stage_document(operations=("document.read",))
+                for goal, criterion, expected in (
+                    ("Verify: release-notes", "document.sha256", Block.DENIED),
+                    ("Read: ../release-notes", "document.read", Block.UNSUPPORTED_GOAL),
+                    ("Read: release-notes", "plan.recorded", Block.UNSUPPORTED_CRITERION),
+                ):
+                    await self.deliver_objective(await self.open_objective(goal, criterion))
+                    self.assertEqual(self.ledger.read(self.objective_scope).objective.block, expected)
+                path, grant, _, _ = self.stage_document()
+                alias = self.root / "moved-docs"
+                path.parent.rename(alias)
+                path.parent.symlink_to(alias, target_is_directory=True)
+                await self.deliver_objective(await self.open_objective("Read: release-notes", "document.read"))
+                self.assertEqual(self.ledger.read(self.objective_scope).objective.block, Block.DENIED)
+                path.parent.unlink()
+                alias.rename(path.parent)
+                external_grant = self.root / "grant.json"
+                grant.rename(external_grant)
+                grant.symlink_to(external_grant)
+                await self.deliver_objective(await self.open_objective("Read: release-notes", "document.read"))
+                self.assertEqual(self.ledger.read(self.objective_scope).objective.block, Block.DENIED)
+                observe.assert_not_called()
+            self.assertEqual(self.model_calls, [])
+
+        async def test_objectif_document_reopens_and_refuses_unsafe_or_changed_files(self):
+            await self.mount_objectif()
+            path, _, body, _ = self.stage_document()
+            documents = self.adapter._forum_thread_controls[1].documents
+            real_observe = documents.observe
+
+            def mutate_after_first_read(*args):
+                observation = real_observe(*args)
+                if path.read_bytes() == body:
+                    path.write_bytes(b"Changed after the first read")
+                return observation
+
+            with patch.object(documents, "observe", side_effect=mutate_after_first_read) as observe:
+                await self.deliver_objective(await self.open_objective("Read: release-notes", "document.read"))
+                self.assertEqual(observe.call_count, 2)
+            obj = self.ledger.read(self.objective_scope).objective
+            self.assertEqual((obj.block, obj.verified, obj.document_evidence), (Block.DOCUMENT_MISMATCH, (), None))
+            # Verify starts from disk too, not evidence from an earlier run.
+            await self.deliver_objective(await self.open_objective("Verify: release-notes", "document.sha256"))
+            self.assertEqual(self.ledger.read(self.objective_scope).objective.block, Block.DOCUMENT_MISMATCH)
+            alias = self.root / "outside.md"
+            alias.write_bytes(body)
+            for replace in (lambda: path.symlink_to(alias), lambda: os.link(alias, path),
+                            lambda: os.mkfifo(path), lambda: path.write_bytes(b"a" * (MAX_DOCUMENT_BYTES + 1))):
+                path.unlink()
+                replace()
+                await self.deliver_objective(await self.open_objective("Verify: release-notes", "document.sha256"))
+                obj = self.ledger.read(self.objective_scope).objective
+                self.assertEqual((obj.block, obj.verified), (Block.DOCUMENT_UNAVAILABLE, ()))
+            self.assertEqual(self.model_calls, [])
+
+        async def test_objectif_document_inflight_stop_role_and_worker_fences(self):
+            await self.mount_objectif()
+            path, grant, _, pin = self.stage_document()
+            for fence in ("stop", "role", "replace", "pause-and-repin", "remove-grant"):
+                with self.subTest(fence=fence):
+                    documents = self.adapter._forum_thread_controls[1].documents
+                    real_observe = documents.observe
+                    entered, release = asyncio.Event(), threading.Event()
+                    loop = asyncio.get_running_loop()
+
+                    def held(*args):
+                        observation = real_observe(*args)
+                        loop.call_soon_threadsafe(entered.set)
+                        if not release.wait(timeout=10):
+                            raise AssertionError("Document read not released")
+                        return observation
+
+                    with patch.object(documents, "observe", side_effect=held) as observe:
+                        submit = await self.open_objective("Read: release-notes", "document.read")
+                        task = asyncio.create_task(self.deliver_objective(submit))
+                        try:
+                            await asyncio.wait_for(entered.wait(), 5)
+                            if fence == "stop":
+                                await self.deliver_objective(self.objective_event(Action.STOP))
+                            elif fence == "role":
+                                self.member.roles = []
+                            elif fence == "replace":
+                                await self.adapter.disconnect()
+                                self.client, self.adapter, self.authority = await self.connect()
+                                await self.deliver_objective(self.objective_event(Action.REFRESH))
+                            elif fence == "pause-and-repin":
+                                await self.deliver_objective(self.objective_event(Action.PAUSE))
+                                path.write_bytes(b"New approved version")
+                                dump(grant, {"owner_id": "120", "operations": ["document.read"],
+                                             "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+                                await self.deliver_objective(self.objective_event(Action.RESUME))
+                            else:
+                                grant.unlink()
+                        finally:
+                            release.set()
+                            self.assertNotIn("Document verified", await task)
+                        observe.assert_called_once()
+                    self.member.roles = [self.role]
+                    obj = self.ledger.read(self.objective_scope).objective
+                    phase, block = {"stop": (Phase.STOPPED, None), "role": (Phase.BLOCKED, Block.DENIED),
+                                    "replace": (Phase.BLOCKED, Block.WORKER_REPLACED),
+                                    "pause-and-repin": (Phase.BLOCKED, Block.DENIED),
+                                    "remove-grant": (Phase.BLOCKED, Block.DENIED)}[fence]
+                    self.assertEqual((obj.phase, obj.block, obj.verified, obj.document_evidence), (phase, block, (), None))
+                    self.assertNotIn(pin, await self.deliver_objective(self.objective_event(Action.DETAILS)))
+                    await self.client.emit("on_interaction", submit)
+                    self.stage_document()
+            self.assertEqual(self.model_calls, [])
 
         async def test_objectif_native_verify_plan_and_restart_readback(self):
             await self.mount_objectif()
