@@ -33,6 +33,11 @@ class Block(str, Enum):
     NO_PROGRESS = "no further authorized step or verification"
     LIMIT = "step limit reached with unverified criteria"
     INTERRUPTED = "interrupted step; its effects need reconciliation"
+    UNSUPPORTED_GOAL = "only a 'Plan: …' goal can run without project tools"
+    UNSUPPORTED_CRITERION = "only 'plan.recorded' is a verifiable criterion in this backend"
+    INVALID_PLAN = "the model did not return a valid plan; no evidence was recorded"
+    MODEL_UNAVAILABLE = "the restricted model request failed; no evidence was recorded"
+    WORKER_REPLACED = "the worker was replaced; no inference or evidence will be retried automatically"
 
 
 class PolicyError(Exception):
@@ -79,6 +84,10 @@ class Objective:
     block: Block | None = None
     pending: bool = False
     blocked_on: int | None = None
+    session_id: str | None = None
+    attempt_id: str | None = None
+    worker_id: str | None = None
+    plan: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -149,6 +158,7 @@ class Transaction:
         if obj is not None:
             obj["criteria"] = tuple(obj["criteria"])
             obj["verified"] = tuple(obj["verified"])
+            obj["plan"] = tuple(obj.get("plan", ()))
             obj["phase"] = Phase(obj["phase"])
             obj["block"] = Block(obj["block"]) if obj["block"] else None
         return ThreadState(Mode(data["mode"]), data["revision"], Objective(**obj) if obj else None,

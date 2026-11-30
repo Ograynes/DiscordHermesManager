@@ -13,8 +13,9 @@ import os
 import secrets
 
 from ..dhm_install.provision import CHANNEL_ACCESS, VIEW_CHANNEL
-from .components import PREFIX, EventKind, EventResult, PublicEvent, notice, thread_panel
-from .modes import PlanInput, PolicyError, RunPolicy, Scope, ThreadStore, snowflake
+from .components import PREFIX, Action, EventKind, EventResult, PublicEvent, notice, thread_panel
+from .modes import Block, PlanInput, PolicyError, RunPolicy, Scope, ThreadStore, snowflake
+from .objective import GOAL_PREFIX, PLAN_INSTRUCTION, ObjectiveLedger, Operation, PlanEvidence
 from .routes import Binding, PanelRouter, Surface
 
 log = logging.getLogger(__name__)
@@ -24,6 +25,10 @@ _MAX_ACTIVITY = 20
 # Closed projection of canonical admission outcomes; no payloads, prompts, or IDs cross over.
 _OUTCOME_RESULT = {"completed": EventResult.SUCCEEDED, "failed": EventResult.FAILED,
                    "rejected": EventResult.BLOCKED, "interrupted": EventResult.BLOCKED}
+
+
+class ObjectiveDenied(Exception):
+    """A current attempt's scope or lifecycle no longer allows an operation."""
 
 
 class Store(ThreadStore):
@@ -121,11 +126,13 @@ class RestrictedTextPlanner:
             raise PolicyError("Planning input is empty or too long.")
         return [{"role": "user", "content": content}]
 
-    async def _dispatch(self, messages):
+    async def _dispatch(self, messages, *, before_attempt=None, local_primary_only=False):
         pilot = self.pilot
         if getattr(pilot, "use_profile_text_models", False):
             from plugins.platforms.discord.forum_bridge_profile_model import ProfileModelError, complete
             try:
+                if local_primary_only:
+                    return await complete(self.home, messages, before_attempt=before_attempt, local_primary_only=True)
                 return await complete(self.home, messages)
             except ProfileModelError as exc:
                 raise PolicyError("The profile's restricted text routes are unavailable.") from exc
@@ -136,6 +143,8 @@ class RestrictedTextPlanner:
         complete_port = getattr(forum_bridge_text_turn, "_complete", None)
         if complete_port is None:
             raise PolicyError("The restricted text dispatcher is not available.")
+        if before_attempt is not None:
+            await before_attempt()
         return await complete_port(port, messages)
 
 
@@ -146,7 +155,16 @@ class ThreadControls:
         self.installation, self.layout = installation, layout
         self.store = Store(runtime.directory / THREAD_STATE)
         self.planner = RestrictedTextPlanner(pilot, runtime.home)
+        self.objectives = ObjectiveLedger(self.store)
         self.lanes = tuple(asyncio.Lock() for _ in range(16))
+
+    def objective_granted(self, scope):
+        pilot = self.pilot
+        return (getattr(pilot, "bounded_objectives", False) is True and pilot.text_runtime_enabled
+                and hasattr(self.runtime.discord.ui, "Label")
+                and self.adapter._forum_thread_controls == (self.runtime.bot, self) and not self.adapter._disconnecting
+                and scope.thread_id is not None
+                and (scope.guild_id, scope.parent_id) == (str(pilot.scope.guild_id), str(pilot.scope.forum_id)))
 
     @classmethod
     def attach(cls, runtime, adapter, *, installation, layout):
@@ -247,7 +265,7 @@ class ThreadControls:
         if not reserve:
             return
         state = await asyncio.to_thread(self.store.read, scope)
-        view = self.layout(self.runtime.discord, thread_panel(state, False, restricted_text=True))
+        view = self.layout(self.runtime.discord, thread_panel(state, self.objective_granted(scope), restricted_text=True))
         try:
             # discord.py supplies enforce_nonce; never retry an unconfirmed intent ourselves.
             posted = await thread.send(view=view, allowed_mentions=self.runtime.mentions, nonce=secrets.token_hex(12))
@@ -267,6 +285,7 @@ class ThreadControls:
             if target is None or target[1] != sid:
                 return None
             scope, _, thread, _ = target
+            await asyncio.to_thread(self.objectives.recover, scope, granted=self.objective_granted(scope))
             try:
                 async with asyncio.timeout(10):
                     await self.publish(scope, sid, thread)
@@ -344,15 +363,35 @@ class ThreadControls:
                 or not snowflake(str(interaction.channel_id)) or not snowflake(str(interaction.user.id))
                 or interaction.message is None or interaction.user.bot or interaction.response.is_done()):
             return
+        if custom.startswith(f"{PREFIX}{Action.START.value}:"):
+            await self._open_objective(interaction, custom)
+            return
         try:
             await interaction.response.defer(ephemeral=True, thinking=True)
         except (rt.discord.HTTPException, rt.discord.InteractionResponded):
             return
-        reply = notice(_DENIED)
+        attempt = None
+        canonical = None
         try:
             async with self.lanes[interaction.channel_id % len(self.lanes)]:
-                reply = await self._interact(interaction, custom)
+                reply, target = await self._route_interaction(interaction, custom)
+                if target is not None and reply["type"] == 7:
+                    scope, sid, canonical = target
+                    if custom.startswith((f"{PREFIX}{Action.SUBMIT.value}:", f"{PREFIX}{Action.RESUME.value}:")):
+                        attempt = await asyncio.to_thread(self.objectives.attempt, scope, str(interaction.id))
+                    if not await self._edit_panel(interaction.user.id, scope, sid, canonical, reply["data"],
+                                                  objective=attempt is not None):
+                        if attempt is not None:
+                            await asyncio.to_thread(self.objectives.settle, attempt, Block.DENIED)
+                            attempt = None
+                        reply = notice("The panel was not updated because access changed. Use Refresh to check its state.")
+                    else:
+                        reply = notice("Thread controls updated.")
+            if attempt is not None and canonical is not None:
+                reply = await self._run_objective(attempt, canonical)
         except Exception:
+            if attempt is not None:
+                await asyncio.to_thread(self.objectives.settle, attempt, Block.INTERRUPTED)
             log.warning("DiscordHermesManager: project panel operation could not be confirmed")
             reply = notice("The change or panel update could not be confirmed. Use Refresh before retrying.")
         view = self.layout(rt.discord, reply["data"])
@@ -363,40 +402,144 @@ class ThreadControls:
         finally:
             view.stop()
 
-    async def _interact(self, interaction, custom):
+    async def _open_objective(self, interaction, custom):
+        sdk = self.runtime.discord
+        try:
+            # A modal is an initial response and cannot follow a defer.
+            async with asyncio.timeout(2.3), self.lanes[interaction.channel_id % len(self.lanes)]:
+                reply, _ = await self._route_interaction(interaction, custom)
+        except Exception:
+            reply = notice("The objective form is unavailable. Use Refresh and try again.")
+        if reply["type"] == 9:
+            data = reply["data"]
+            modal = sdk.ui.Modal(title=data["title"], custom_id=data["custom_id"], timeout=300)
+            for field in data["components"]:
+                spec = field["component"]
+                modal.add_item(sdk.ui.Label(text=field["label"], description=field["description"],
+                                           component=sdk.ui.TextInput(custom_id=spec["custom_id"],
+                                               style=sdk.TextStyle.paragraph, min_length=spec["min_length"],
+                                               max_length=spec["max_length"], required=True)))
+            try:
+                await interaction.response.send_modal(modal)
+            except (sdk.HTTPException, sdk.InteractionResponded):
+                log.warning("DiscordHermesManager: could not deliver objective form")
+            finally:
+                modal.stop()  # SDK callbacks never dispatch the submit.
+        else:
+            view = self.layout(sdk, reply["data"] if reply["type"] == 4 else notice("Refresh the panel first.")["data"])
+            try:
+                await interaction.response.send_message(ephemeral=True, view=view, allowed_mentions=self.runtime.mentions)
+            except (sdk.HTTPException, sdk.InteractionResponded):
+                log.warning("DiscordHermesManager: could not deliver objective form status")
+            finally:
+                view.stop()
+
+    async def _route_interaction(self, interaction, custom):
         thread_id, user_id = interaction.channel_id, interaction.user.id
         details = custom.startswith(f"{PREFIX}details:")
         async with asyncio.timeout(10):
             target = await self.fresh(thread_id, user_id, write=not details)
             if target is None:
-                return notice(_DENIED)
-            scope, sid, thread, _roles = target
+                return notice(_DENIED), None
+            scope, sid, thread, roles = target
             _, message_id = await asyncio.to_thread(self.store.mount, scope, sid)
             if message_id is None or not self.panel_matches(interaction.message, thread,
                                                             self.install[0]["bot_id"], message_id):
-                return notice(_DENIED)
+                return notice(_DENIED), None
             canonical = await thread.fetch_message(int(message_id))
             if not self.panel_matches(canonical, thread, self.install[0]["bot_id"], message_id):
-                return notice(_DENIED)
+                return notice(_DENIED), None
         role = self.install[0]["admin_role_id"]  # derived only after the fresh member check
         raw = {"id": str(interaction.id), "type": interaction.type.value, "data": interaction.data,
                "guild_id": scope.guild_id, "channel_id": scope.channel_id, "message": {"id": message_id},
-               "member": {"user": {"id": str(user_id)}, "roles": [role]}}
+               "member": {"user": {"id": str(user_id)}, "roles": list(roles)}}
+        granted = self.objective_granted(scope)
         router = PanelRouter(self.store, {message_id: Binding(scope, Surface.THREAD)}, guild_id=scope.guild_id,
-                             role_id=role, views=self, restricted_text=True)
+                             role_id=role, views=self, restricted_text=True,
+                             objective=(self.objectives, sid) if granted else None)
         if self.authority() is None:
-            return notice(_DENIED)
+            return notice(_DENIED), None
+        await asyncio.to_thread(self.objectives.recover, scope, granted=granted)
         reply = await asyncio.to_thread(router.route, raw, scope)
-        if reply is None:
-            return notice(_DENIED)
-        if reply["type"] != 7:
-            return reply
-        view = self.layout(self.runtime.discord, reply["data"])
+        return reply or notice(_DENIED), (scope, sid, canonical)
+
+    async def _edit_panel(self, user_id, scope, sid, canonical, payload, *, objective=False):
+        view = self.layout(self.runtime.discord, payload)
         try:
             async with asyncio.timeout(10):
-                if await self.fresh(thread_id, user_id, write=True) is None:
-                    return notice("The panel was not updated because access changed. Use Refresh to check its state.")
+                current = await self.fresh(int(scope.channel_id), user_id, write=True)
+                if current is None or current[:2] != (scope, sid) or (objective and not self.objective_granted(scope)):
+                    return False
                 await canonical.edit(view=view, allowed_mentions=self.runtime.mentions)
         finally:
             view.stop()
-        return notice("Thread controls updated.")
+        return True
+
+    async def _authorize_objective(self, attempt, canonical, operation: Operation):
+        scope, obj = attempt.scope, attempt.objective
+        if (operation not in (Operation.DRAFT_PLAN, Operation.RECORD_EVIDENCE)
+                or not self.objective_granted(scope) or not self.objectives.current(attempt)):
+            raise ObjectiveDenied
+        try:
+            async with asyncio.timeout(10):
+                target = await self.fresh(int(scope.channel_id), int(obj.owner), write=True)
+                if target is None or target[:2] != (scope, obj.session_id):
+                    raise ObjectiveDenied
+                _, _, thread, roles = target
+                _, message_id = await asyncio.to_thread(self.store.mount, scope, obj.session_id)
+                if message_id != str(canonical.id) or self.install[0]["admin_role_id"] not in roles:
+                    raise ObjectiveDenied
+                message = await thread.fetch_message(canonical.id)
+                if not self.panel_matches(message, thread, self.install[0]["bot_id"], message_id):
+                    raise ObjectiveDenied
+        except Exception as exc:
+            raise ObjectiveDenied from exc
+        if not self.objective_granted(scope) or not self.objectives.current(attempt):
+            raise ObjectiveDenied
+
+    async def _run_objective(self, attempt, canonical):
+        obj = attempt.objective
+        lane = self.lanes[int(attempt.scope.channel_id) % len(self.lanes)]
+        called = False
+
+        async def before_attempt():
+            nonlocal called
+            if called:
+                raise PolicyError("Only one model request is authorized per explicit attempt.")
+            async with lane:
+                await self._authorize_objective(attempt, canonical, Operation.DRAFT_PLAN)
+                called = True
+
+        brief = obj.goal[len(GOAL_PREFIX):]
+        result: PlanEvidence | Block
+        try:
+            if self.pilot.use_profile_text_models:
+                async with lane:
+                    await self._authorize_objective(attempt, canonical, Operation.DRAFT_PLAN)
+            answer = await self.planner._dispatch([{"role": "user", "content": PLAN_INSTRUCTION + brief}],
+                                                  before_attempt=before_attempt, local_primary_only=True)
+        except ObjectiveDenied:
+            await asyncio.to_thread(self.objectives.settle, attempt, Block.DENIED)
+            return notice("The attempt was stopped because its access or controls changed. Use Refresh.")
+        except Exception:
+            result = Block.MODEL_UNAVAILABLE
+        else:
+            try:
+                result = PlanEvidence.from_model(answer) if called else Block.MODEL_UNAVAILABLE
+            except (ValueError, RecursionError):
+                result = Block.INVALID_PLAN
+        async with lane:
+            try:
+                await self._authorize_objective(attempt, canonical, Operation.RECORD_EVIDENCE)
+            except ObjectiveDenied:
+                await asyncio.to_thread(self.objectives.settle, attempt, Block.DENIED)
+                return notice("No evidence was recorded because access or controls changed. Use Refresh.")
+            state = await asyncio.to_thread(self.objectives.settle, attempt, result)
+            if state is None:
+                return notice("This attempt is no longer current. Use Refresh.")
+            if not await self._edit_panel(int(obj.owner), attempt.scope, obj.session_id, canonical,
+                                          thread_panel(state, True, restricted_text=True), objective=True):
+                return notice("The panel could not be updated because access changed. Use Refresh.")
+        if isinstance(result, Block):
+            return notice(f"Blocked: {result.value}. Use Refresh for status.")
+        return notice("Plan draft recorded and verified. Open Details to read it. No plan steps were executed.")

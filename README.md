@@ -29,6 +29,8 @@ Le mode est sélectionnable par fil avec un menu ; le choix reste après redéma
 - **Plan** : analyser et proposer des étapes ; ne pas modifier le projet ni exécuter des actions à effet de bord. Un passage explicite à l’exécution est requis.
 - **Objectif** : définir le résultat et les critères de réussite, exécuter les étapes autorisées, rendre la progression visible, puis vérifier le résultat ou signaler précisément le blocage. Boutons **Pause**, **Reprendre** et **Arrêter** ; aucune extension des permissions par le mode.
 
+Le [premier parcours Objectif](docs/runtime-panels.md#opt-in-to-bounded-objectif), désactivé par défaut, sait générer et enregistrer un brouillon de plan dans un fil projet autorisé. Le seul critère vérifiable est `plan.recorded` : aucune étape du plan n'est exécutée. Les autres objectifs restent bloqués, sans accès aux outils génériques ni au terminal.
+
 ### Publication
 
 La CI vérifie les sommes épinglées, l’application des patchs et les tests hors ligne. Le parcours complet reste à valider avant de taguer la v1.0 : notamment **Objectif**, la reprise de l’historique, le basculement sur les abonnements et le test réel Discord ↔ Hermes. Les configurations privées, tokens et historiques ne font pas partie du dépôt.

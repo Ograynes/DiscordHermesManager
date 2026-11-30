@@ -13,6 +13,7 @@ from .components import (PREFIX, Action, ConfigSummary, KanbanStatus, MessageCal
                          PublicEvent, Response, config_view, details_view, kanban_view,
                          notice, objective_modal, thread_panel)
 from .modes import Actor, Mode, PolicyError, Scope, ThreadState, ThreadStore, control, set_mode, snowflake, start
+from .objective import ObjectiveLedger
 
 
 class Surface(str, Enum):
@@ -138,12 +139,14 @@ class PanelRouter:
     """
 
     def __init__(self, store: ThreadStore | None, bindings: Bindings, *, guild_id: str, role_id: str,
-                 views: Views | None = None, objective_available: bool = False, restricted_text: bool = False):
+                 views: Views | None = None, objective_available: bool = False, restricted_text: bool = False,
+                 objective: tuple[ObjectiveLedger, str] | None = None):
         if not snowflake(guild_id) or not snowflake(role_id) or guild_id == role_id:
             raise ValueError("Configure a guild and its exact non-@everyone role ID")
         self.store, self.bindings, self.guild_id, self.role_id = store, bindings, guild_id, role_id
-        self.views, self.objective_available = views, objective_available
+        self.views, self.objective_available = views, objective_available or objective is not None
         self.restricted_text = restricted_text
+        self.objective = objective
 
     def route(self, raw: Mapping[str, object], observed: Scope | None) -> Response | None:
         """None means not our namespace; an invalid owned interaction is denied privately."""
@@ -203,14 +206,23 @@ class PanelRouter:
                                 click.nonce, observed, click.message_id, click.actor.user_id, click.revision)):
                             raise PolicyError("This form is not available. Open Start again.")
                         update = start(state, click.id, click.actor.user_id, *click.fields)
+                        if self.objective is not None:
+                            ledger, sid = self.objective
+                            update = ledger.arm(update, sid, click.id)
                     elif click.action == Action.MODE and click.mode is not None:
-                        if self.restricted_text and click.mode == Mode.OBJECTIVE:
-                            raise PolicyError("This thread supports text replies only.")
+                        if self.restricted_text and click.mode == Mode.OBJECTIVE and self.objective is None:
+                            raise PolicyError("This thread does not have an objective grant.")
                         update = set_mode(state, click.mode)
                     else:
                         if click.action == Action.RESUME and not self.objective_available:
                             raise PolicyError("No objective backend is connected.")
-                        update = control(state, click.action.value)
+                        if self.objective is not None:
+                            ledger, sid = self.objective
+                            update = ledger.control(state, sid, click.actor.user_id, click.action.value, click.id)
+                        elif self.restricted_text:
+                            raise PolicyError("This thread does not have an objective grant.")
+                        else:
+                            update = control(state, click.action.value)
                     return self._update(tx.put(observed, state, update))
                 except PolicyError as exc:
                     return notice(str(exc))
@@ -231,6 +243,14 @@ class PanelRouter:
                 statuses = self.views.kanban(scope, click.actor)
                 return notice(kanban_view(statuses) if statuses is not None else _NO_VIEW)
             events = self.views.events(scope, click.actor)
-            return notice(details_view(events) if events is not None else _NO_VIEW)
+            text = details_view(events) if events is not None else _NO_VIEW
+            if self.objective is not None:
+                ledger, sid = self.objective
+                evidence = ledger.evidence(scope, sid, click.actor.user_id)
+                if evidence:
+                    lines = [f"{i}. `{step}`" for i, step in enumerate(
+                        (item.replace("`", "'").replace("@", "＠") for item in evidence), 1)]
+                    text += "\n\n**Recorded plan draft — not executed**\n" + "\n".join(lines)
+            return notice(text)
         except Exception:
             return notice("The data source could not be read.")

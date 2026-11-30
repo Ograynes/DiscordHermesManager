@@ -850,7 +850,7 @@ new file mode 100644
 +    with pytest.raises(AuthorityRefusal):
 +        prove_desktop_project(tmp_path, params, str(primary))
 diff --git a/plugins/platforms/discord/adapter.py b/plugins/platforms/discord/adapter.py
-index 086d1d6ea6183fd4ae2b0b969b9113e0d0be738c..fb84be06ba7a4da116a357190c08abe7928bfd05 100644
+index 086d1d6ea6183fd4ae2b0b969b9113e0d0be738c..19e934c72a3e74c1c486db401bab68282f066d22 100644
 --- a/plugins/platforms/discord/adapter.py
 +++ b/plugins/platforms/discord/adapter.py
 @@ -1214,6 +1214,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
@@ -870,7 +870,7 @@ index 086d1d6ea6183fd4ae2b0b969b9113e0d0be738c..fb84be06ba7a4da116a357190c08abe7
              assert event_client is not None
              project_forums_online = False
  
-@@ -1835,6 +1838,64 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
+@@ -1835,6 +1838,71 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
          pilot = getattr(self, '_forum_pilot', None)
          return pilot is not None and pilot.isolates(channel, guild_id, channel_id)
  
@@ -888,7 +888,7 @@ index 086d1d6ea6183fd4ae2b0b969b9113e0d0be738c..fb84be06ba7a4da116a357190c08abe7
 +
 +            if (self._client is not bot or self._forum_thread_controls is not mount
 +                    or self._forum_pilot is not pilot or self._disconnecting or not self._ready_event.is_set()
-+                    or interaction.type != sdk.InteractionType.component
++                    or interaction.type not in (sdk.InteractionType.component, sdk.InteractionType.modal_submit)
 +                    or interaction.guild_id != pilot.scope.guild_id
 +                    or bot.user is None or interaction.application_id != bot.application_id or interaction.response.is_done()
 +                    or not _is_id(interaction.id) or not _is_id(interaction.channel_id)):
@@ -901,9 +901,16 @@ index 086d1d6ea6183fd4ae2b0b969b9113e0d0be738c..fb84be06ba7a4da116a357190c08abe7
 +                    or message.webhook_id is not None or not message.flags.components_v2):
 +                return
 +            custom = interaction.data.get('custom_id') if isinstance(interaction.data, dict) else None
-+            if (not isinstance(custom, str) or not custom.startswith(
-+                    ('dhm:v1:mode:', 'dhm:v1:refresh:', 'dhm:v1:details:'))
-+                    or self._forum_interactions.is_duplicate(str(interaction.id))):
++            if not isinstance(custom, str):
++                return
++            if interaction.type == sdk.InteractionType.modal_submit:
++                if not pilot.bounded_objectives or not custom.startswith('dhm:v1:goal:'):
++                    return
++            elif not (custom.startswith(('dhm:v1:mode:', 'dhm:v1:refresh:', 'dhm:v1:details:')) or (
++                    pilot.bounded_objectives and custom.startswith(
++                        ('dhm:v1:start:', 'dhm:v1:pause:', 'dhm:v1:resume:', 'dhm:v1:stop:')))):
++                return
++            if self._forum_interactions.is_duplicate(str(interaction.id)):
 +                return
 +            # Fresh Discord authorization and canonical message/active binding proof live in the
 +            # panel. Its existing SQLite interaction claim is the durable dedupe for state changes.
@@ -935,7 +942,7 @@ index 086d1d6ea6183fd4ae2b0b969b9113e0d0be738c..fb84be06ba7a4da116a357190c08abe7
      def _forum_pilot_isolates_interaction(self, interaction):
          return self._forum_pilot_isolates_channel(
              getattr(interaction, 'channel', None), getattr(interaction, 'guild_id', None),
-@@ -2275,6 +2336,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
+@@ -2275,6 +2343,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
      async def disconnect(self) -> None:
          """Disconnect from Discord."""
          self._disconnecting = True
@@ -988,3 +995,77 @@ index cb79f392a6f7913943e2b32080df1e688bb74b7b..c59e1dd38857798aac1ee9998b61a947
                  answer = await _complete(pilot.starter_text_model_port, messages)
          except AuthorityRefusal:
              await asyncio.to_thread(store.admissions.settle, **fence, outcome='rejected')
+diff --git a/plugins/platforms/discord/forum_bridge_ingress.py b/plugins/platforms/discord/forum_bridge_ingress.py
+index 1b72669ae3002b3c4516347b81ca51762780801b..1c0842839897bc0e9711bcbff2ae8e80b89806be 100644
+--- a/plugins/platforms/discord/forum_bridge_ingress.py
++++ b/plugins/platforms/discord/forum_bridge_ingress.py
+@@ -58,6 +58,7 @@ class Pilot:
+     starter_text_model_port: int | None = None
+     desktop_text_member_id: int | None = None
+     use_profile_text_models: bool = False
++    bounded_objectives: bool = False
+     _staging_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(4), init=False,
+                                               repr=False, compare=False)
+     _active_creates: set[int] = field(default_factory=set, init=False, repr=False, compare=False)
+@@ -70,7 +71,7 @@ class Pilot:
+             raise ValueError('discord.forum_pilot requires an explicit boolean enabled flag')
+         fields = {'guild_id', 'category_id', 'forum_id', 'role_id', 'project_id', 'primary'}
+         optional = {'desktop_outbound', 'queue_discord_starter', 'starter_text_model_port', 'desktop_text_member_id',
+-                    'use_profile_text_models'}
++                    'use_profile_text_models', 'bounded_objectives'}
+         if set(raw) - optional != fields | {'enabled'}:
+             raise ValueError('discord.forum_pilot requires exactly guild/category/forum/role IDs, a project ID and primary')
+         outbound = raw.get('desktop_outbound', False)
+@@ -87,6 +88,9 @@ class Pilot:
+         use_profile = raw.get('use_profile_text_models', False)
+         if type(use_profile) is not bool or (use_profile and not queue_starter):
+             raise ValueError('discord.forum_pilot.use_profile_text_models requires a boolean and queue_discord_starter')
++        bounded = raw.get('bounded_objectives', False)
++        if type(bounded) is not bool or (bounded and not (use_profile or model_port is not None)):
++            raise ValueError('discord.forum_pilot.bounded_objectives requires a boolean and the scoped text runtime')
+         desktop_member = raw.get('desktop_text_member_id')
+         if 'desktop_text_member_id' in raw:
+             member_id = str(desktop_member)
+@@ -101,7 +105,7 @@ class Pilot:
+             raise ValueError('discord.forum_pilot requires an immutable project ID and absolute primary')
+         destination = Destination(**ids, project_id=project_id, primary=primary)
+         return cls(destination, ForumScope(**{key: int(value) for key, value in ids.items()}),
+-                   outbound, queue_starter, model_port, desktop_member, use_profile)
++                   outbound, queue_starter, model_port, desktop_member, use_profile, bounded)
+ 
+     @property
+     def text_runtime_enabled(self):
+diff --git a/plugins/platforms/discord/forum_bridge_profile_model.py b/plugins/platforms/discord/forum_bridge_profile_model.py
+index bf52fbcdbaea914347cff3dbdf75764074423298..6f9adc8f08b4cc582534c734aeff88bc3bae8a58 100644
+--- a/plugins/platforms/discord/forum_bridge_profile_model.py
++++ b/plugins/platforms/discord/forum_bridge_profile_model.py
+@@ -430,7 +430,7 @@ async def _attempt(route, model, messages, config):
+     return checked_answer(_decode(body, route.mode, stream))
+ 
+ 
+-async def complete(home, messages, *, before_attempt=None):
++async def complete(home, messages, *, before_attempt=None, local_primary_only=False):
+     from agent.runtime_scope import bind_state, scope_for_profile
+     from agent.secret_scope import is_multiplex_active
+     from agent.session_client_env import client_env_scope
+@@ -461,6 +461,20 @@ async def complete(home, messages, *, before_attempt=None):
+ 
+     async with asyncio.timeout(45):
+         config, entries = await asyncio.to_thread(in_owner, _snapshot)
++        if local_primary_only:
++            # Bounded objectives cannot resolve or refresh provider credentials, contact a
++            # fallback, or invoke a custom named route. Require an explicit static local primary.
++            entry = entries[0]
++            base = entry.get('base_url')
++            if (before_attempt is None or entry['provider'] != 'custom' or not base
++                    or _url(base).hostname not in _LOOPBACK
++                    or entry.get('api_mode') not in (None, '', 'chat_completions')
++                    or any(entry.get(key) for key in ('api_key', 'key_env', 'api_key_env', 'openai_runtime'))):
++                raise ProfileModelError('objective_requires_static_loopback_primary')
++            await before_attempt()
++            require_owner()
++            route = _ResolvedRoute('custom', base.strip().rstrip('/'), 'chat_completions', 'no-key-required')
++            return await _attempt(route, entry['model'], messages, {})
+         for index, entry in enumerate(entries):
+             try:
+                 route = await asyncio.to_thread(in_owner, _resolve, config, entry, index == 0)

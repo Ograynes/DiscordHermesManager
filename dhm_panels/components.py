@@ -157,16 +157,17 @@ def thread_panel(state: ThreadState, objective_available: bool, *, restricted_te
     menu: Select = {"type": 3, "custom_id": custom_id(Action.MODE, revision), "min_values": 1,
                     "max_values": 1, "options": [
                         {"label": label, "value": mode.value, "default": state.mode == mode}
-                        for mode, label in _MODE_LABELS.items() if not restricted_text or mode != Mode.OBJECTIVE]}
+                        for mode, label in _MODE_LABELS.items()
+                        if objective_available or not restricted_text or mode != Mode.OBJECTIVE]}
     buttons = [button("Refresh", Action.REFRESH, revision), button("Details", Action.DETAILS, revision)]
     rows: list[Row] = [{"type": 1, "components": [menu]}]
     if state.mode == Mode.OBJECTIVE:
         running = obj is not None and obj.phase == Phase.RUNNING
         paused = obj is not None and obj.phase == Phase.PAUSED
-        pending = obj is not None and obj.pending
+        pause_blocked = obj is not None and obj.pending and obj.session_id is None
         rows.append({"type": 1, "components": [
             button("Start", Action.START, revision, disabled=not objective_available or state.active, style=1),
-            button("Pause", Action.PAUSE, revision, disabled=not running or pending),
+            button("Pause", Action.PAUSE, revision, disabled=not running or pause_blocked),
             button("Resume", Action.RESUME, revision, disabled=not paused or not objective_available),
             button("Stop", Action.STOP, revision, disabled=not state.active, style=4),
         ]})
@@ -177,9 +178,9 @@ def thread_panel(state: ThreadState, objective_available: bool, *, restricted_te
 def objective_modal(revision: int, nonce: str) -> ModalCallback:
     return {"type": 9, "data": {"title": "Start an objective", "custom_id": f"{custom_id(Action.SUBMIT, revision)}:{nonce}",
                                 "components": [
-        {"type": 18, "label": "Goal", "description": "Describe the result you want.", "component": {
+        {"type": 18, "label": "Goal", "description": "For a plan draft, enter Plan: followed by the brief.", "component": {
             "type": 4, "custom_id": "goal", "style": 2, "min_length": 1, "max_length": 400, "required": True}},
-        {"type": 18, "label": "Success criteria", "description": "1–5 distinct criteria, one per line.", "component": {
+        {"type": 18, "label": "Success criteria", "description": "Use plan.recorded to verify a stored draft.", "component": {
             "type": 4, "custom_id": "criteria", "style": 2, "min_length": 1, "max_length": 1100, "required": True}},
     ]}}
 

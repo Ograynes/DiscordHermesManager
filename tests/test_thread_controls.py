@@ -7,7 +7,9 @@ Hermes + discord.py on PYTHONPATH and runs only with DHM_TEST_NATIVE=1.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import os
+import socket
 import sys
 import tempfile
 import types
@@ -21,7 +23,7 @@ if "dhm_plugin" not in sys.modules:
     sys.modules["dhm_plugin"] = pkg
 
 from dhm_plugin.dhm_panels.components import Action, EventKind, EventResult, PublicEvent, custom_id
-from dhm_plugin.dhm_panels.modes import Mode, PlanInput, PolicyError, Scope
+from dhm_plugin.dhm_panels.modes import Block, Mode, Phase, PlanInput, PolicyError, Scope
 from dhm_plugin.dhm_panels.routes import Binding, PanelRouter, Surface
 from dhm_plugin.dhm_panels.thread_controls import RestrictedTextPlanner, Store, ThreadControls
 
@@ -262,18 +264,31 @@ if os.environ.get("DHM_TEST_NATIVE") == "1":
                 self.project_id = projects_db.create_project(conn, name="Approved", folders=[str(self.primary)])
             # Loopback restricted text dispatcher: no tools, no redirects, loopback only.
             self.model_calls = []
+            self.model_handler = None
 
             async def model(request):
-                self.model_calls.append(await request.json())
+                payload = await request.json()
+                self.model_calls.append(payload)
+                if self.model_handler:
+                    return await self.model_handler(payload)
                 return web.json_response({"text": "1. Review the authorized snapshot."})
 
             app = web.Application()
             app.router.add_post("/discord-forum-pilot/v1/complete", model)
+            app.router.add_post("/{route}/chat/completions", model)
             self.server = web.AppRunner(app)
             await self.server.setup()
             site = web.TCPSite(self.server, "127.0.0.1", 0)
             await site.start()
             self.addAsyncCleanup(self.server.cleanup)
+            def loopback_only(connect):
+                def guarded(sock, address):
+                    if sock.family in (socket.AF_INET, socket.AF_INET6):
+                        assert ipaddress.ip_address(address[0]).is_loopback, f"Blocked non-loopback socket: {address}"
+                    return connect(sock, address)
+                return guarded
+            self.enterContext(patch.object(socket.socket, "connect", loopback_only(socket.socket.connect)))
+            self.enterContext(patch.object(socket.socket, "connect_ex", loopback_only(socket.socket.connect_ex)))
             self.extra = {"forum_pilot": {
                 "enabled": True, "guild_id": str(GUILD_I), "category_id": str(CATEGORY_I), "forum_id": str(PFORUM),
                 "role_id": str(ROLE_I), "project_id": self.project_id, "primary": str(self.primary),
@@ -347,8 +362,260 @@ if os.environ.get("DHM_TEST_NATIVE") == "1":
                 data["values"] = values
             return NS(id=number, application_id=APP_I, guild_id=GUILD_I, channel=thread, channel_id=PTHREAD,
                       user=member, message=panel, permissions=discord.Permissions(view_channel=True),
-                      response=NS(is_done=lambda: False, defer=AsyncMock(), send_message=AsyncMock()),
+                      response=NS(is_done=lambda: False, defer=AsyncMock(), send_message=AsyncMock(),
+                                  send_modal=AsyncMock()),
                       edit_original_response=AsyncMock(), type=discord.InteractionType.component, data=data)
+
+        async def mount_objectif(self):
+            from plugins.platforms.discord.forum_bridge_client import DiscordForumClient
+
+            self.extra["forum_pilot"]["bounded_objectives"] = True
+            self.client, self.adapter, self.authority = await self.connect()
+            guild, self.project_thread, self.panel, self.member, messages = self.fake_thread()
+            self.client.http = NS(token="fixture-not-a-real-discord-token")
+            self.number = 2000
+            self.objective_scope = Scope(str(GUILD_I), str(PFORUM), str(PTHREAD))
+
+            def post(mid, text, author):
+                message = NS(id=mid, guild=guild, channel=self.project_thread, author=author,
+                             type=discord.MessageType.default, content=text, webhook_id=None,
+                             edited_at=None, attachments=[], stickers=[], message_snapshots=[])
+                messages[mid] = message
+                return message
+
+            async def rest(_sink, method, path, *, json):
+                self.assertEqual((method, path), ("POST", f"channels/{PTHREAD}/messages"))
+                reply = post(801, json["content"], self.client.user)
+                return {"id": str(reply.id), "channel_id": str(PTHREAD),
+                        "author": {"id": str(BOT_I)}, "content": reply.content}
+
+            self.post = post
+            self.discord_rest = self.enterContext(patch.object(DiscordForumClient, "_request", autospec=True,
+                                                              side_effect=rest))
+            self.assertTrue(await self.adapter._dispatch_discord_message(post(PTHREAD, "fixture starter", self.member)))
+            mount = self.adapter._forum_thread_controls
+            self.assertIsNotNone(mount)
+            self.ledger = mount[1].store
+            self.session = self.ledger.session_for(self.objective_scope)
+            payload = serialized(self.project_thread.send.call_args.kwargs)
+            menu = payload["components"][0]["components"][1]["components"][0]
+            self.assertEqual([option["value"] for option in menu["options"]], ["chat", "plan", "objectif"])
+            await self.client.emit("on_interaction", self.objective_event(Action.MODE, values=["objectif"]))
+            self.assertEqual(self.ledger.read(self.objective_scope).mode, Mode.OBJECTIVE)
+            self.model_calls.clear()
+
+        def objective_event(self, action, *, values=None, override=None):
+            self.number += 1
+            revision = self.ledger.read(self.objective_scope).control_revision
+            event = self.interaction(self.number, custom_id(action, revision), self.member,
+                                     self.panel, self.project_thread, values=values)
+            for key, value in (override or {}).items():
+                setattr(event, key, value)
+            return event
+
+        async def open_objective(self, goal="Plan: Review the release", criteria="plan.recorded"):
+            start = self.objective_event(Action.START)
+            await asyncio.gather(*(self.client.emit("on_interaction", start) for _ in range(2)))
+            start.response.defer.assert_not_awaited()
+            start.response.send_message.assert_not_awaited()
+            start.response.send_modal.assert_awaited_once()
+            modal = start.response.send_modal.call_args.args[0].to_dict()
+            for label, value in zip(modal["components"], (goal, criteria), strict=True):
+                label["component"]["value"] = value
+            return self.objective_event(Action.SUBMIT, override={
+                "type": discord.InteractionType.modal_submit, "data": modal})
+
+        async def deliver_objective(self, event):
+            await self.client.emit("on_interaction", event)
+            event.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+            event.response.send_message.assert_not_awaited()
+            event.edit_original_response.assert_awaited_once()
+            return runtime_fixture.rendered(event.edit_original_response.call_args.kwargs)
+
+        async def test_objectif_native_verify_plan_and_restart_readback(self):
+            await self.mount_objectif()
+
+            async def model(_payload):
+                return web.json_response({"text": '{"steps":["Check the release notes", "Summarize the result"]}'})
+
+            self.model_handler = model
+            submit = await self.open_objective()
+            self.assertIn("Plan draft recorded and verified", await self.deliver_objective(submit))
+            await self.client.emit("on_interaction", submit)
+            submit.response.defer.assert_awaited_once()
+            self.assertEqual(len(self.model_calls), 1)
+            payload, = self.model_calls
+            self.assertEqual(set(payload), {"messages"})
+            prompt, = payload["messages"]
+            self.assertEqual(set(prompt), {"role", "content"})
+            self.assertTrue(prompt["content"].endswith("\nReview the release"))
+            self.assertNotIn("fixture starter", prompt["content"])
+            obj = self.ledger.read(self.objective_scope).objective
+            self.assertEqual((obj.phase, obj.verified, obj.steps, obj.pending), (Phase.COMPLETE, (0,), 1, False))
+            self.assertIn("1/1 verified", runtime_fixture.rendered(self.panel.edit.call_args.kwargs))
+            with patch.object(self.adapter, "handle_message", new_callable=AsyncMock) as generic:
+                await self.adapter._dispatch_discord_message(self.post(803, "Do not turn this into a tool call", self.member))
+                generic.assert_not_awaited()
+            self.assertEqual(len(self.model_calls), 1)  # ordinary messages cannot start or advance Objectif
+            self.discord_rest.assert_awaited_once()  # starter reply, never plan content or a tool result
+            transcript = self.authority.persistence.messages.read_transcript(self.session)
+            self.assertEqual([row.content for row in transcript], ["fixture starter", "1. Review the authorized snapshot."])
+            await self.adapter.disconnect()
+            self.client, self.adapter, self.authority = await self.connect()
+            self.client.http = NS(token="fixture-not-a-real-discord-token")
+            result = await self.deliver_objective(self.objective_event(Action.DETAILS))
+            self.assertIn("Recorded plan draft — not executed", result)
+            self.assertIn("Check the release notes", result)
+            self.assertEqual(len(self.model_calls), 1)
+
+        async def test_objectif_refuses_ungranted_goal_and_model_commands(self):
+            await self.mount_objectif()
+            await self.deliver_objective(await self.open_objective("Run tests via terminal"))
+            obj = self.ledger.read(self.objective_scope).objective
+            self.assertEqual((obj.phase, obj.block, obj.steps), (Phase.BLOCKED, Block.UNSUPPORTED_GOAL, 0))
+            await self.deliver_objective(await self.open_objective(criteria="plan.recorded\nTerminal tests pass"))
+            obj = self.ledger.read(self.objective_scope).objective
+            self.assertEqual((obj.block, obj.blocked_on, obj.verified), (Block.UNSUPPORTED_CRITERION, 1, ()))
+            self.assertIn("criterion 2", runtime_fixture.rendered(self.panel.edit.call_args.kwargs))
+            self.assertEqual(self.model_calls, [])
+
+            async def model(_payload):
+                return web.json_response({"text": '{"steps":["test"],"tool_calls":[{"name":"terminal"}]}'})
+
+            self.model_handler = model
+            result = await self.deliver_objective(await self.open_objective())
+            self.assertIn("did not return a valid plan", result)
+            obj = self.ledger.read(self.objective_scope).objective
+            self.assertEqual((obj.phase, obj.block, obj.verified, obj.plan), (Phase.BLOCKED, Block.INVALID_PLAN, (), ()))
+            self.assertEqual(len(self.model_calls), 1)
+            self.discord_rest.assert_awaited_once()
+
+        async def held_model(self):
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            async def model(_payload):
+                entered.set()
+                await release.wait()
+                return web.json_response({"text": '{"steps":["Inspect the release notes"]}'})
+
+            self.model_handler = model
+            self.addCleanup(release.set)
+            return entered, release
+
+        async def test_objectif_pause_resume_stop_fence_in_flight_results(self):
+            await self.mount_objectif()
+            entered, release = await self.held_model()
+            submit = await self.open_objective()
+            running = asyncio.create_task(self.deliver_objective(submit))
+            await asyncio.wait_for(entered.wait(), 5)
+            await self.deliver_objective(self.objective_event(Action.PAUSE))
+            release.set()
+            self.assertIn("No evidence was recorded", await running)
+            obj = self.ledger.read(self.objective_scope).objective
+            self.assertEqual((obj.phase, obj.steps, obj.plan), (Phase.PAUSED, 1, ()))
+            await self.adapter.disconnect()
+            self.client, self.adapter, _ = await self.connect()
+            self.assertEqual(len(self.model_calls), 1)
+            entered, release = await self.held_model()
+            resumed = asyncio.create_task(self.deliver_objective(self.objective_event(Action.RESUME)))
+            await asyncio.wait_for(entered.wait(), 5)
+            await self.deliver_objective(self.objective_event(Action.STOP))
+            release.set()
+            self.assertIn("No evidence was recorded", await resumed)
+            obj = self.ledger.read(self.objective_scope).objective
+            self.assertEqual((obj.phase, obj.steps, obj.verified, obj.plan), (Phase.STOPPED, 2, (), ()))
+            self.assertEqual(len(self.model_calls), 2)
+            self.assertIn("Stopped", runtime_fixture.rendered(self.panel.edit.call_args.kwargs))
+            self.discord_rest.assert_awaited_once()
+
+        async def test_objectif_denial_after_inference_discards_without_publication_or_retry(self):
+            await self.mount_objectif()
+            entered, release = await self.held_model()
+            submit = await self.open_objective()
+            running = asyncio.create_task(self.deliver_objective(submit))
+            await asyncio.wait_for(entered.wait(), 5)
+            edits = self.panel.edit.await_count
+            self.member.roles = []
+            release.set()
+            self.assertIn("access or controls changed", await running)
+            obj = self.ledger.read(self.objective_scope).objective
+            self.assertEqual((obj.phase, obj.block, obj.verified, obj.plan), (Phase.BLOCKED, Block.DENIED, (), ()))
+            self.assertEqual(self.panel.edit.await_count, edits)
+            self.member.roles = [self.role]
+            await self.deliver_objective(self.objective_event(Action.REFRESH))
+            await self.client.emit("on_interaction", submit)
+            self.assertEqual(len(self.model_calls), 1)
+            self.discord_rest.assert_awaited_once()
+
+        async def test_objectif_forged_form_and_role_revoked_before_dispatch(self):
+            await self.mount_objectif()
+            submit = await self.open_objective()
+            forged = self.objective_event(Action.SUBMIT, override={"type": submit.type, "data": {
+                **submit.data, "custom_id": submit.data["custom_id"].rsplit(":", 1)[0] + ":99999"}})
+            self.assertIn("form is not available", await self.deliver_objective(forged))
+            self.assertIsNone(self.ledger.read(self.objective_scope).objective)
+
+            async def revoke(**_kwargs):
+                self.member.roles = []
+
+            # Running state edit is already authorized, but must not authorize the later model call.
+            self.panel.edit.side_effect = revoke
+            self.assertIn("stopped because its access", await self.deliver_objective(submit))
+            obj = self.ledger.read(self.objective_scope).objective
+            self.assertEqual((obj.phase, obj.block, obj.plan), (Phase.BLOCKED, Block.DENIED, ()))
+            self.assertEqual(self.model_calls, [])
+
+        async def test_objectif_profile_dispatcher_does_not_send_to_fallback(self):
+            from plugins.platforms.discord import forum_bridge_profile_model
+
+            cfg = self.extra["forum_pilot"]
+            port = cfg.pop("starter_text_model_port")
+            cfg["use_profile_text_models"] = True
+            dump(self.home / "config.yaml", {
+                "model": {"provider": "custom", "default": "fixture-primary", "base_url": f"http://127.0.0.1:{port}/v1"},
+                "fallback_providers": [{"provider": "custom", "model": "fixture-fallback",
+                                        "base_url": f"http://127.0.0.1:{port}/fallback"}],
+            })
+
+            async def model(payload):
+                if payload["messages"][0]["content"] == "fixture starter":
+                    return web.json_response({"choices": [{"finish_reason": "stop", "message": {
+                        "role": "assistant", "content": "fixture text"}}]})
+                return web.Response(status=503)
+
+            self.model_handler = model
+            await self.mount_objectif()
+            self.discord_rest.assert_awaited_once()
+            with patch.object(forum_bridge_profile_model, "_resolve", side_effect=AssertionError("credential route")) as auth:
+                text = await self.deliver_objective(await self.open_objective())
+                auth.assert_not_called()
+            self.assertIn("restricted model request failed", text)
+            self.assertEqual([payload["model"] for payload in self.model_calls], ["fixture-primary"])
+            self.assertEqual(set(self.model_calls[0]), {"messages", "model"})
+            self.assertEqual(self.ledger.read(self.objective_scope).objective.block, Block.MODEL_UNAVAILABLE)
+
+        async def test_objectif_worker_replacement_never_retries_interrupted_reservation(self):
+            await self.mount_objectif()
+            entered, release = await self.held_model()
+            submit = await self.open_objective()
+            running = asyncio.create_task(self.deliver_objective(submit))
+            await asyncio.wait_for(entered.wait(), 5)
+            running.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await running
+            release.set()
+            self.assertTrue(self.ledger.read(self.objective_scope).objective.pending)
+            await self.adapter.disconnect()
+            self.client, self.adapter, _ = await self.connect()
+            await self.deliver_objective(self.objective_event(Action.REFRESH))
+            obj = self.ledger.read(self.objective_scope).objective
+            self.assertEqual((obj.phase, obj.block, obj.pending), (Phase.BLOCKED, Block.WORKER_REPLACED, False))
+            self.assertIn("no inference or evidence will be retried automatically",
+                          runtime_fixture.rendered(self.panel.edit.call_args.kwargs))
+            # Fresh adapter, same interaction: durable receipt forbids redispatch even on new worker.
+            replay = self.objective_event(Action.SUBMIT, override={"id": submit.id, "type": submit.type, "data": submit.data})
+            self.assertIn("already processed", await self.deliver_objective(replay))
+            self.assertEqual(len(self.model_calls), 1)
 
         async def test_mount_route_plan_and_redacted_feed(self):
             from plugins.platforms.discord.forum_bridge_client import DiscordForumClient
@@ -406,7 +673,7 @@ if os.environ.get("DHM_TEST_NATIVE") == "1":
             click.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
             self.assertEqual(controls.store.read(scope).mode, Mode.PLAN)
             panel.edit.assert_awaited_once()
-            objective = self.interaction(905, custom_id(Action.MODE, 1), member, panel, thread, values=["objective"])
+            objective = self.interaction(905, custom_id(Action.MODE, 1), member, panel, thread, values=["objectif"])
             await client.emit("on_interaction", objective)
             self.assertEqual(controls.store.read(scope).mode, Mode.PLAN)
             with patch.object(DiscordForumClient, "_request", rest):
