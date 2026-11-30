@@ -94,8 +94,10 @@ def preflight(api: API, guild_id: str) -> Preflight:
     permissions = 0
     for role_id in role_ids | {guild_id}:
         permissions |= bitfield(roles[role_id].get("permissions"))
+    # Administrator is accepted by owner decision; it implies every required
+    # permission, so only genuinely missing bits are refused below.
     if permissions & ADMINISTRATOR:
-        raise SetupError("Remove Discord Administrator from the bot; use the documented granular permissions.")
+        permissions |= REQUIRED
     missing = [label for permission, label in REQUIRED_PERMISSIONS.items() if not permissions & permission]
     if missing:
         raise SetupError("Bot is missing guild permissions: " + ", ".join(missing) + ".")

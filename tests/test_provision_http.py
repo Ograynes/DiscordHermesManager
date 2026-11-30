@@ -219,10 +219,10 @@ class ProvisionTests(unittest.TestCase):
             self.setup_discord()
         self.assertFalse(self.fixture.posts)
 
-    def test_refuses_administrator_and_missing_permission(self):
-        self.fixture.roles["401"]["permissions"] = str(REQUIRED | ADMINISTRATOR)
-        with self.assertRaisesRegex(SetupError, "Remove Discord Administrator"):
-            self.setup_discord()
+    def test_administrator_allowed_but_missing_permission_refused(self):
+        self.fixture.roles["401"]["permissions"] = str(ADMINISTRATOR)
+        self.assertEqual(self.setup_discord(check=True)["guild_id"], GUILD)
+        self.assertFalse(self.fixture.posts)
         self.fixture.roles["401"]["permissions"] = "0"
         with self.assertRaisesRegex(SetupError, "Manage Channels.*Manage Roles"):
             self.setup_discord()
