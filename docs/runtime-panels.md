@@ -24,6 +24,22 @@ Creation is deliberately narrow. An operator first writes `<profile>/plugin-data
 
 If the native `discord.project_forums` provisioner is enabled for the same provisioned guild/category and its category still verifies as the approved private one, the private reply says the provisioner can pick the new project up. Otherwise the reply states explicitly that the record is **data only** and no Discord forum rollout is claimed. The panel never creates, edits, or deletes Discord channels itself; forum rollout remains the native provisioner's job.
 
+## Inspect plugins and manage approved skills
+
+The **Plugins & Skills** message in `hermes-config` opens private, role-gated inventories from the same Hermes profile. Each view displays up to 20 entries, showing only safe names and statuses. It does not send file paths, manifest descriptions, skill contents, errors from Hermes, or secrets to Discord. It does not browse catalogs, install, update, remove, or load extensions. Project-scoped plugins and skills, external skills, and plugin-registered skills are outside this view; path-qualified skill names are not displayed.
+
+**Plugins** is read-only. It shows Hermes's installed/bundled plugin discovery and config selection, not proof a plugin is running. Plugins managed separately by Hermes (for example, platform adapters and providers) have no toggle. The native plugin admission path can resolve dependencies and publish a new Python environment; the Desktop toggle can also activate plugin code immediately. Use Hermes locally for those operations rather than bypassing admission or starting it from Discord.
+
+**Skills** shows Discord availability. To opt in to toggling an already installed profile-local skill, review it and its support files, then create `<profile>/plugin-data/discord-hermes-manager/discord-skill-toggles.json` with the exact guild and config-channel IDs from `provisioned.json`. Add up to 25 native skill names, each with the lowercase SHA-256 of the installed `SKILL.md`:
+
+```json
+{"guild_id":"YOUR_GUILD_ID","channel_id":"YOUR_CONFIG_CHANNEL_ID","skills":{"my-reviewed-skill":"SHA256_OF_INSTALLED_SKILL_MD"}}
+```
+
+Keep this file writable only by trusted local operators. The digest pins `SKILL.md`, not supporting files; keep the whole reviewed installation under trusted local control. An invalid or missing policy, a changed or removed skill, ambiguous or symlinked installs, essential or globally disabled skills, and managed or unsupported config do not offer toggles. Reopen **Skills** after editing the allowlist or for each new change. A selection saves immediately and the private picker is single-use and expires in five minutes. It is bound to the opening interaction and actor; the gateway fetches current Discord membership and channel overwrites again before writing.
+
+Only `skills.platform_disabled.discord` changes, through the native atomic config writer. Success means native raw and effective readback confirmed the selected skill's availability setting; it does not mean an existing session reloaded skills, a skill was executed, or any files were installed. As with model edits, the local file backend has no cross-process compare-and-swap against independent Hermes applications; avoid simultaneous local edits and verify locally if confirmation is uncertain.
+
 ## Map a Kanban board
 
 Create or select an existing **named**, non-archived Hermes board you intend to share with holders of the provisioned role. In the same plugin-data directory, create `kanban-board.json` with the exact guild and forum IDs from `provisioned.json`, and the native Hermes board slug:
@@ -91,4 +107,4 @@ env -i HOME="$scratch/home" HERMES_HOME="$scratch/profile" \
   /path/to/hermes-python -m unittest discover -s tests -v
 ```
 
-The native tests drive real plugin registration and `DiscordAdapter.connect()` with a fake Discord client and an injected HTTP connector. They exercise Discord SDK payload serialization, real Hermes config and Kanban stores in a disposable profile, and readback after task creates, status changes, permission drift, and ambiguous receipts. The thread regressions use the production mount hook, native Discord and Desktop turn paths, canonical SQLite, and loopback-only mock models. Objectif tests also exercise staged files through the native modal dispatcher, including content changes between opens, filesystem aliases, revocation, Stop, replay and cold evidence readback. They do not connect to Discord or a real provider.
+The native tests drive real plugin registration and `DiscordAdapter.connect()` with a fake Discord client and an injected HTTP connector. They exercise Discord SDK payload serialization, real Hermes config and Kanban stores in a disposable profile, and readback after task creates, status changes, permission drift, and ambiguous receipts. The extension tests block outbound sockets and cover redacted inventory, Discord-only skill writes, role revocation, forged/replayed controls, stale approval/config, concurrent clicks, and failed readback. The thread regressions use the production mount hook, native Discord and Desktop turn paths, canonical SQLite, and loopback-only mock models. Objectif tests also exercise staged files through the native modal dispatcher, including content changes between opens, filesystem aliases, revocation, Stop, replay and cold evidence readback. They do not connect to Discord or a real provider.

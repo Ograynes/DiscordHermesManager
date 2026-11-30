@@ -21,6 +21,7 @@ class Surface(str, Enum):
     CONFIG = "config"
     KANBAN = "kanban"
     PROJECTS = "projects"
+    EXTENSIONS = "extensions"
 
 
 @dataclass(frozen=True)

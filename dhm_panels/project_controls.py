@@ -131,5 +131,5 @@ class ProjectControls:
             text = str(exc)
         except (Exception, SystemExit):
             text = "Project save could not be verified. Check Desktop before retrying."
-        await rt.reply_to_project_submit(interaction, notice(text))
+        await rt.reply_to_deferred(interaction, notice(text))
         return None

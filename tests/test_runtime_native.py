@@ -42,7 +42,7 @@ if os.environ.get("DHM_TEST_NATIVE") == "1":
 
 
 GUILD, BOT, APP, OWNER, ROLE, CATEGORY, CONFIG, FORUM = range(10, 18)
-CONFIG_MESSAGE, KANBAN_THREAD, PROJECTS_MESSAGE = 30, 31, 32
+CONFIG_MESSAGE, KANBAN_THREAD, PROJECTS_MESSAGE, EXTENSIONS_MESSAGE = 30, 31, 32, 33
 NONCE = "1234567890abcdef12345678"
 BOARD = "private-project"
 TASK_STATE = "kanban-tasks.json"
@@ -232,13 +232,16 @@ class RuntimeFixture(unittest.IsolatedAsyncioTestCase):
         self.thread.type = discord.ChannelType.public_thread
         self.config_message = self.message(CONFIG_MESSAGE, self.config)
         self.projects_message = self.message(PROJECTS_MESSAGE, self.config)
+        self.extensions_message = self.message(EXTENSIONS_MESSAGE, self.config)
         self.kanban_message = self.message(KANBAN_THREAD, self.thread)
-        self.config_messages = {CONFIG_MESSAGE: self.config_message, PROJECTS_MESSAGE: self.projects_message}
+        self.config_messages = {CONFIG_MESSAGE: self.config_message, PROJECTS_MESSAGE: self.projects_message,
+                                EXTENSIONS_MESSAGE: self.extensions_message}
 
         async def send_config(view=None, **kwargs):
             payload = serialized({"view": view, "allowed_mentions": kwargs["allowed_mentions"]})
             control = payload["components"][0]["components"][1]["components"][0]["custom_id"]
-            return self.config_message if control.startswith("dhm:v1:config:") else self.projects_message
+            return {"config": self.config_message, "projects": self.projects_message,
+                    "extensions": self.extensions_message}[control.split(":")[2]]
 
         self.config.send = AsyncMock(side_effect=send_config)
         self.config.fetch_message = AsyncMock(side_effect=lambda mid: self.config_messages[mid])
@@ -295,13 +298,14 @@ class RuntimeFixture(unittest.IsolatedAsyncioTestCase):
         async def completed():
             while not path.exists() or any(
                     json.loads(path.read_text())["panels"].get(surface) is None
-                    for surface in ("kanban", "projects")):
+                    for surface in ("kanban", "projects", "extensions")):
                 await asyncio.sleep(0.005)
         await asyncio.wait_for(completed(), timeout=1)
 
     def build_event(self, action, msg, *, has_role=True, user_id=100, **overrides):
         member = Mock(spec=discord.Member)
         member.id, member.guild, member.bot, member.pending = user_id, self.guild, False, False
+        member.guild_permissions = discord.Permissions.none() if has_role else discord.Permissions.all()
         member.is_timed_out.return_value = False
         member.roles = [self.role] if has_role else [NS(id=GUILD, permissions=discord.Permissions.all())]
         response = NS(is_done=lambda: False, send_message=AsyncMock(), defer=AsyncMock(), send_modal=AsyncMock())
@@ -341,9 +345,10 @@ class NativeRuntimeTests(RuntimeFixture):
         client = await self.connect()
         # Connect happens after first READY; mounting must not need a second READY.
         await self.wait_for_initial_mount()
-        self.assertEqual(self.config.fetch_message.await_count, 2)
+        self.assertEqual(self.config.fetch_message.await_count, 3)
         self.config.fetch_message.assert_any_await(CONFIG_MESSAGE)
         self.config.fetch_message.assert_any_await(PROJECTS_MESSAGE)
+        self.config.fetch_message.assert_any_await(EXTENSIONS_MESSAGE)
         self.thread.fetch_message.assert_awaited_once_with(KANBAN_THREAD)
         posted = [serialized(call.kwargs) for call in self.config.send.call_args_list]
         posted.append(serialized(self.forum.create_thread.call_args.kwargs))
@@ -353,12 +358,13 @@ class NativeRuntimeTests(RuntimeFixture):
             self.assertEqual(payload["allowed_mentions"], {"parse": []})
             container = payload["components"][0]
             self.assertEqual(container["type"], 17)
-            controls.add(container["components"][1]["components"][0]["custom_id"])
-        self.assertEqual(controls, {"dhm:v1:config:0", "dhm:v1:kanban:0", "dhm:v1:projects:list"})
+            controls.update(button["custom_id"] for button in container["components"][1]["components"])
+        self.assertEqual(controls, {"dhm:v1:config:0", "dhm:v1:kanban:0", "dhm:v1:projects:list", "dhm:v1:projects:create",
+                                    "dhm:v1:extensions:plugins", "dhm:v1:extensions:skills"})
         await client.emit("on_ready")
         rebuilt = await self.connect()
         await rebuilt.emit("on_ready")
-        self.assertEqual(self.config.send.await_count, 2)
+        self.assertEqual(self.config.send.await_count, 3)
         self.forum.create_thread.assert_awaited_once()
         summary = await self.click(rebuilt, "dhm:v1:config:0", self.config_message)
         self.assertIn("Main model configured: yes", summary)
@@ -424,7 +430,7 @@ class NativeRuntimeTests(RuntimeFixture):
         self.config.send.assert_not_awaited()
         client.application_id = APP
         await client.emit("on_ready")
-        self.assertEqual(self.config.send.await_count, 2)
+        self.assertEqual(self.config.send.await_count, 3)
 
     async def test_no_repost_on_ambiguous_or_invalid_publication(self):
         # Config POST returns an identity that cannot be verified; forum and projects still mount.
@@ -435,7 +441,7 @@ class NativeRuntimeTests(RuntimeFixture):
         self.assertIsNone(state["panels"]["config"])
         self.assertEqual(state["panels"]["projects"]["message_id"], str(PROJECTS_MESSAGE))
         await client.emit("on_ready")
-        self.assertEqual(self.config.send.await_count, 2)
+        self.assertEqual(self.config.send.await_count, 3)
         self.assertIn("unavailable", await self.click(client, "dhm:v1:config:0", self.config_message))
         self.assertIn("No active projects", await self.click(client, "dhm:v1:projects:list", self.projects_message))
 

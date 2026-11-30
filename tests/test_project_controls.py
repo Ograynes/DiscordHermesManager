@@ -101,7 +101,7 @@ class FakeRuntime:
             return "Data only: no Discord forum rollout is enabled on this gateway."
         return "If activated, the native provisioner can pick up eligible projects. No Discord forum was confirmed."
 
-    async def reply_to_project_submit(self, interaction, reply):
+    async def reply_to_deferred(self, interaction, reply):
         self.replies.append(reply)
 
 
