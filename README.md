@@ -2,6 +2,8 @@
 
 Plugin auto-hébergé pour faire de Discord l’interface principale de Hermes. **En développement : le bootstrap et les panneaux natifs Configuration et Kanban en lecture seule ne constituent pas encore le produit complet.** Voir [le guide du bootstrap](docs/bootstrap.md) et [le guide des panneaux](docs/runtime-panels.md). N’activez pas le pont dans un profil de production sur la seule base de ces tests.
 
+Le [guide de préparation du pilote](docs/pilot.md) permet de tester l’installation et de générer une configuration désactivée à partir d’un profil déjà provisionné, sans démarrer le pont.
+
 ## Périmètre de la v1.0
 
 - **Installation :** installation depuis GitHub sur son propre Hermes. Le token du bot est configuré localement. Après vérification du serveur cible et des droits effectifs du bot, installation et réparation des salons, forums et panneaux sans doublons. L’installateur signale les prérequis Discord qui nécessitent une action manuelle.
