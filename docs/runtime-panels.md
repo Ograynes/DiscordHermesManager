@@ -16,6 +16,14 @@ This edits the same profile's native `config.yaml` as Desktop and reads back the
 
 Remote Config, symlinked config files, managed keys, custom primaries, and unsupported or over-limit fallback lists must be edited through the deployment's own tools. Discord writes serialize with one another and use Hermes's native in-process config locks and atomic writer. A save rejects a changed snapshot; Hermes's file backend does not provide an atomic compare-and-swap against independent Desktop/CLI processes. Avoid simultaneous edits from different applications. If a change cannot be confirmed, check Desktop before retrying.
 
+## Manage projects
+
+When the gateway is ready, the plugin also mounts a Components V2 **projects** message in `hermes-config`, next to Configuration. Holders of the provisioned role can privately list this profile's Hermes projects (names and slugs from the canonical per-profile `projects.db`, capped at 20 entries, always as private replies with mentions disabled) and register an existing workspace folder as a project through a single-use modal form.
+
+Creation is deliberately narrow. An operator first writes `<profile>/plugin-data/discord-hermes-manager/project-root.json` with the exact provisioned guild and config-channel IDs and one approved absolute `root` directory (canonical path, no symlinks, disjoint from the Hermes home and the user's home directory). The form only accepts a direct subfolder key of that root, so Discord input can never become an arbitrary filesystem path. The write goes through the canonical `hermes_cli.projects_db` under the profile provisioning lock, is idempotent (the same name/folder converges to the existing verified record instead of duplicating it), and is confirmed only after a read-only readback of the saved row. Replayed, expired, forged, or wrong-actor modal tokens are refused privately, and the exact role, scope, and panel message are rechecked at mutation time.
+
+If the native `discord.project_forums` provisioner is enabled for the same provisioned guild/category and its category still verifies as the approved private one, the private reply says the provisioner can pick the new project up. Otherwise the reply states explicitly that the record is **data only** and no Discord forum rollout is claimed. The panel never creates, edits, or deletes Discord channels itself; forum rollout remains the native provisioner's job.
+
 ## Map a Kanban board
 
 Create or select an existing **named**, non-archived Hermes board you intend to share with holders of the provisioned role. In the same plugin-data directory, create `kanban-board.json` with the exact guild and forum IDs from `provisioned.json`, and the native Hermes board slug:
@@ -36,6 +44,12 @@ Keep `kanban-tasks.json` with the provisioning and panel files in backups. It ho
 
 The separate `kanban-task-threads` plugin informed the pending-create and stable-name design. Its webhook-first transport, event/reply publishing, title-based renderer, and state model do not enforce this provisioned bot/role/overwrite scope or the status-only Components V2 projection. This bridge uses the same Hermes native board but does not depend on that plugin. Do not run both publishers against the same forum.
 
+## Project thread controls
+
+With the patched gateway and the restricted-text forum pilot enabled, the first eligible live turn in an active, bound project thread mounts a Chat/Plan panel. The gateway does not scan historical, passive, unbound, archived, or locked threads to publish panels. Only the exact provisioned role can interact with a read-back-confirmed panel, and Details shows redacted admission outcomes only.
+
+Chat and Plan both use the same tool-free text dispatcher. Each new Discord or Desktop turn takes a mode snapshot before publication or inference. Plan asks the model for a proposal only; no agent, tools, or project writes are available in either mode. The canonical transcript records the original user text and the reply, not the added planning instruction. Inputs that cannot fit the restricted text limit with the Plan instruction are refused. Objectif is not offered on this surface.
+
 ## Offline verification
 
 The default offline suite does not require Hermes or discord.py. For the native tests, use an existing Hermes interpreter with discord.py installed, the corresponding Hermes checkout, and an empty disposable home. From the plugin checkout:
@@ -49,4 +63,4 @@ env -i HOME="$scratch/home" HERMES_HOME="$scratch/profile" \
   /path/to/hermes-python -m unittest discover -s tests -v
 ```
 
-The native tests drive real plugin registration and `DiscordAdapter.connect()` with a fake Discord client and an injected HTTP connector. They exercise Discord SDK payload serialization, real Hermes config and Kanban stores, and readback after task creates, status changes, permission drift, and ambiguous receipts. They do not connect to Discord.
+The native tests drive real plugin registration and `DiscordAdapter.connect()` with a fake Discord client and an injected HTTP connector. They exercise Discord SDK payload serialization, real Hermes config and Kanban stores, and readback after task creates, status changes, permission drift, and ambiguous receipts. The thread regression uses the production mount hook, the native Discord and Desktop turn paths, canonical SQLite, and a loopback-only mock model. It does not connect to Discord or a provider.

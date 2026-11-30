@@ -42,7 +42,7 @@ if os.environ.get("DHM_TEST_NATIVE") == "1":
 
 
 GUILD, BOT, APP, OWNER, ROLE, CATEGORY, CONFIG, FORUM = range(10, 18)
-CONFIG_MESSAGE, KANBAN_THREAD = 30, 31
+CONFIG_MESSAGE, KANBAN_THREAD, PROJECTS_MESSAGE = 30, 31, 32
 NONCE = "1234567890abcdef12345678"
 BOARD = "private-project"
 TASK_STATE = "kanban-tasks.json"
@@ -67,6 +67,7 @@ class FakeBot:
         self.user, self.application_id = NS(id=BOT), APP
         self.guild, self.listeners, self.events = guild, {}, {}
         self.ready = False
+        self.closed = False
 
     def add_listener(self, handler, name):
         self.listeners.setdefault(name, []).append(handler)
@@ -93,10 +94,18 @@ class FakeBot:
         return self.ready
 
     def is_closed(self):
-        return False
+        return self.closed
+
+    async def close(self):
+        self.ready = False
+        self.closed = True
 
     def get_guild(self, gid):
         return self.guild if gid == self.guild.id else None
+
+    async def fetch_guild(self, gid, *, with_counts):
+        assert not with_counts
+        return self.get_guild(gid)
 
 
 class TaskREST:
@@ -210,7 +219,8 @@ class RuntimeFixture(unittest.IsolatedAsyncioTestCase):
                         get_role=lambda rid: self.role if rid == ROLE else None)
         self.config = self.channel(CONFIG, "config_channel", "hermes-config", discord.ChannelType.text)
         self.forum = self.channel(FORUM, "kanban_forum", "kanban", discord.ChannelType.forum)
-        self.guild.get_channel = {CONFIG: self.config, FORUM: self.forum}.get
+        self.category = self.channel(CATEGORY, "category", "Hermes", discord.ChannelType.category)
+        self.guild.get_channel = {CONFIG: self.config, FORUM: self.forum, CATEGORY: self.category}.get
         self.guild.fetch_channel = AsyncMock(side_effect=self.guild.get_channel)
         self.rest = TaskREST(self.directory)
         self.guild.active_threads = AsyncMock(side_effect=lambda: self.rest.find(False))
@@ -221,9 +231,17 @@ class RuntimeFixture(unittest.IsolatedAsyncioTestCase):
         self.thread.id, self.thread.guild, self.thread.parent_id = KANBAN_THREAD, self.guild, FORUM
         self.thread.type = discord.ChannelType.public_thread
         self.config_message = self.message(CONFIG_MESSAGE, self.config)
+        self.projects_message = self.message(PROJECTS_MESSAGE, self.config)
         self.kanban_message = self.message(KANBAN_THREAD, self.thread)
-        self.config.send = AsyncMock(return_value=self.config_message)
-        self.config.fetch_message = AsyncMock(return_value=self.config_message)
+        self.config_messages = {CONFIG_MESSAGE: self.config_message, PROJECTS_MESSAGE: self.projects_message}
+
+        async def send_config(view=None, **kwargs):
+            payload = serialized({"view": view, "allowed_mentions": kwargs["allowed_mentions"]})
+            control = payload["components"][0]["components"][1]["components"][0]["custom_id"]
+            return self.config_message if control.startswith("dhm:v1:config:") else self.projects_message
+
+        self.config.send = AsyncMock(side_effect=send_config)
+        self.config.fetch_message = AsyncMock(side_effect=lambda mid: self.config_messages[mid])
         self.forum.create_thread = AsyncMock(return_value=NS(thread=self.thread, message=self.kanban_message))
         self.thread.fetch_message = AsyncMock(return_value=self.kanban_message)
 
@@ -247,14 +265,15 @@ class RuntimeFixture(unittest.IsolatedAsyncioTestCase):
     def message(self, mid, channel):
         return NS(id=mid, channel=channel, author=NS(id=BOT), flags=discord.MessageFlags(components_v2=True))
 
-    async def connect(self):
+    async def connect(self, *, extra=None):
         manager = PluginManager()
         manifest = PluginManifest(name="discord-hermes-manager", version="0.1.0", description="test")
         plugin.register(PluginContext(manifest=manifest, manager=manager))
         self.assertEqual(len(manager.get_platform_handler_factories("discord")), 1)
         client = FakeBot(self.guild)
-        adapter = native.DiscordAdapter(PlatformConfig(enabled=True, token="fixture-not-a-real-discord-token", extra={}))
-        self.addAsyncCleanup(adapter._cancel_bot_task)
+        adapter = native.DiscordAdapter(PlatformConfig(enabled=True, token="fixture-not-a-real-discord-token",
+                                                         extra=extra or {}))
+        self.addAsyncCleanup(adapter.disconnect)
         adapter._slash_commands = False
         with (patch("hermes_cli.plugins.get_plugin_manager", return_value=manager),
               patch.object(native.commands, "Bot", return_value=client),
@@ -274,32 +293,38 @@ class RuntimeFixture(unittest.IsolatedAsyncioTestCase):
     async def wait_for_initial_mount(self):
         path = self.directory / "panels.json"
         async def completed():
-            while not path.exists() or not json.loads(path.read_text())["panels"].get("kanban"):
+            while not path.exists() or any(
+                    json.loads(path.read_text())["panels"].get(surface) is None
+                    for surface in ("kanban", "projects")):
                 await asyncio.sleep(0.005)
         await asyncio.wait_for(completed(), timeout=1)
 
-    async def click(self, client, action, msg, *, has_role=True, user_id=100, full=False, **overrides):
+    def build_event(self, action, msg, *, has_role=True, user_id=100, **overrides):
         member = Mock(spec=discord.Member)
         member.id, member.guild, member.bot, member.pending = user_id, self.guild, False, False
         member.is_timed_out.return_value = False
         member.roles = [self.role] if has_role else [NS(id=GUILD, permissions=discord.Permissions.all())]
-        response = NS(is_done=lambda: False, send_message=AsyncMock(), defer=AsyncMock())
-        edit_original_response = AsyncMock()
+        response = NS(is_done=lambda: False, send_message=AsyncMock(), defer=AsyncMock(), send_modal=AsyncMock())
         event = dict(id=800, application_id=APP, guild_id=GUILD, channel=msg.channel,
                      channel_id=msg.channel.id, user=member, message=msg,
                      permissions=discord.Permissions(view_channel=True), response=response,
-                     edit_original_response=edit_original_response,
+                     edit_original_response=AsyncMock(),
                      type=discord.InteractionType.component,
                      data={"custom_id": action, "component_type": 2})
         event.update(overrides)
-        await client.emit("on_interaction", NS(**event))
+        return NS(**event)
+
+    async def click(self, client, action, msg, *, full=False, **overrides):
+        event = self.build_event(action, msg, **overrides)
+        response = event.response
+        await client.emit("on_interaction", event)
         if response.defer.await_count:
             response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
             response.send_message.assert_not_awaited()
-            edit_original_response.assert_awaited_once()
-            reply = edit_original_response.call_args.kwargs
+            event.edit_original_response.assert_awaited_once()
+            reply = event.edit_original_response.call_args.kwargs
         else:
-            edit_original_response.assert_not_awaited()
+            event.edit_original_response.assert_not_awaited()
             if response.send_message.call_args is None:
                 return None
             response.send_message.assert_awaited_once()
@@ -316,20 +341,24 @@ class NativeRuntimeTests(RuntimeFixture):
         client = await self.connect()
         # Connect happens after first READY; mounting must not need a second READY.
         await self.wait_for_initial_mount()
-        self.config.fetch_message.assert_awaited_once_with(CONFIG_MESSAGE)
+        self.assertEqual(self.config.fetch_message.await_count, 2)
+        self.config.fetch_message.assert_any_await(CONFIG_MESSAGE)
+        self.config.fetch_message.assert_any_await(PROJECTS_MESSAGE)
         self.thread.fetch_message.assert_awaited_once_with(KANBAN_THREAD)
-        for post, control in ((self.config.send, "dhm:v1:config:0"),
-                              (self.forum.create_thread, "dhm:v1:kanban:0")):
-            payload = serialized(post.call_args.kwargs)
+        posted = [serialized(call.kwargs) for call in self.config.send.call_args_list]
+        posted.append(serialized(self.forum.create_thread.call_args.kwargs))
+        controls = set()
+        for payload in posted:
             self.assertTrue(payload["flags"] & (1 << 15))
             self.assertEqual(payload["allowed_mentions"], {"parse": []})
             container = payload["components"][0]
             self.assertEqual(container["type"], 17)
-            self.assertEqual(container["components"][1]["components"][0]["custom_id"], control)
+            controls.add(container["components"][1]["components"][0]["custom_id"])
+        self.assertEqual(controls, {"dhm:v1:config:0", "dhm:v1:kanban:0", "dhm:v1:projects:list"})
         await client.emit("on_ready")
         rebuilt = await self.connect()
         await rebuilt.emit("on_ready")
-        self.config.send.assert_awaited_once()
+        self.assertEqual(self.config.send.await_count, 2)
         self.forum.create_thread.assert_awaited_once()
         summary = await self.click(rebuilt, "dhm:v1:config:0", self.config_message)
         self.assertIn("Main model configured: yes", summary)
@@ -337,6 +366,7 @@ class NativeRuntimeTests(RuntimeFixture):
         self.assertNotIn("secret", summary)
         self.home.joinpath("config.yaml").write_text("{}\n", encoding="utf-8")
         self.assertIn("Main model configured: no", await self.click(rebuilt, "dhm:v1:config:0", self.config_message))
+        self.assertIn("No active projects", await self.click(rebuilt, "dhm:v1:projects:list", self.projects_message))
 
     async def test_scope_role_and_canonical_message_are_required(self):
         client = await self.connect()
@@ -354,8 +384,13 @@ class NativeRuntimeTests(RuntimeFixture):
         self.assertIn("unavailable", await self.click(client, "dhm:v1:kanban:0", self.config_message))
         self.thread.parent_id = 999
         self.assertIn("unavailable", await self.click(client, "dhm:v1:kanban:0", self.kanban_message))
+        self.assertIn("unavailable", await self.click(client, "dhm:v1:projects:list", self.config_message))
+        self.assertIn("unavailable", await self.click(client, "dhm:v1:projects:list", self.projects_message, has_role=False))
+        self.assertIn("unavailable", await self.click(client, "dhm:v1:projects:list", self.message(999, self.config)))
+        self.assertIn("No active projects", await self.click(client, "dhm:v1:projects:list", self.projects_message))
         self.config.overwrites.pop(self.role)
         self.assertIn("unavailable", await self.click(client, "dhm:v1:config:0", self.config_message))
+        self.assertIn("unavailable", await self.click(client, "dhm:v1:projects:list", self.projects_message))
 
     async def test_board_is_native_explicit_redacted_and_live(self):
         client = await self.connect()
@@ -381,7 +416,7 @@ class NativeRuntimeTests(RuntimeFixture):
     async def test_publication_requires_provisioned_bot_and_private_audience(self):
         self.config.overwrites.pop(self.role)
         client = await self.connect()
-        await self.wait_for_initial_mount()
+        await client.emit("on_ready")
         self.config.send.assert_not_awaited()
         self.config.overwrites = self.channel(CONFIG, "config_channel", "hermes-config", discord.ChannelType.text).overwrites
         client.application_id = 999
@@ -389,18 +424,116 @@ class NativeRuntimeTests(RuntimeFixture):
         self.config.send.assert_not_awaited()
         client.application_id = APP
         await client.emit("on_ready")
-        self.config.send.assert_awaited_once()
+        self.assertEqual(self.config.send.await_count, 2)
 
     async def test_no_repost_on_ambiguous_or_invalid_publication(self):
-        # Config POST returns an identity that cannot be verified; forum still mounts.
-        self.config.fetch_message.return_value = self.message(999, self.config)
+        # Config POST returns an identity that cannot be verified; forum and projects still mount.
+        self.config_messages[CONFIG_MESSAGE] = self.message(999, self.config)
         client = await self.connect()
         await self.wait_for_initial_mount()
         state = json.loads((self.directory / "panels.json").read_text())
         self.assertIsNone(state["panels"]["config"])
+        self.assertEqual(state["panels"]["projects"]["message_id"], str(PROJECTS_MESSAGE))
         await client.emit("on_ready")
-        self.config.send.assert_awaited_once()
+        self.assertEqual(self.config.send.await_count, 2)
         self.assertIn("unavailable", await self.click(client, "dhm:v1:config:0", self.config_message))
+        self.assertIn("No active projects", await self.click(client, "dhm:v1:projects:list", self.projects_message))
+
+    def write_root(self):
+        workspace = self.root / "workspaces"
+        (workspace / "alpha").mkdir(parents=True, exist_ok=True)
+        (workspace / "beta").mkdir(exist_ok=True)
+        dump(self.directory / "project-root.json",
+             {"guild_id": str(GUILD), "channel_id": str(CONFIG), "root": str(workspace)})
+        return workspace
+
+    async def open_create_form(self, client, **kwargs):
+        event = self.build_event("dhm:v1:projects:create", self.projects_message, **kwargs)
+        await client.emit("on_interaction", event)
+        event.response.send_modal.assert_awaited_once()
+        return event.response.send_modal.call_args.args[0].custom_id
+
+    def submit_event(self, token, name, folder, **kwargs):
+        return self.build_event(token, self.projects_message, type=discord.InteractionType.modal_submit,
+                                data={"custom_id": token, "components": [
+                                    {"type": 18, "component": {"type": 4, "custom_id": "name", "value": name}},
+                                    {"type": 18, "component": {"type": 4, "custom_id": "folder", "value": folder}}]},
+                                **kwargs)
+
+    def submit_text(self, event):
+        if event.response.defer.await_count:
+            event.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+            reply = event.edit_original_response.call_args.kwargs
+        else:
+            reply = event.response.send_message.call_args.kwargs
+            self.assertTrue(reply["ephemeral"])
+        return rendered(reply)
+
+    async def test_projects_panel_create_verifies_store_and_replays_safely(self):
+        from hermes_cli import projects_db
+        workspace = self.write_root()
+        client = await self.connect()
+        await self.wait_for_initial_mount()
+        self.assertIn("No active projects", await self.click(client, "dhm:v1:projects:list", self.projects_message))
+        token = await self.open_create_form(client)
+        self.assertTrue(token.startswith("dhm:v1:projects:submit:"))
+        event = self.submit_event(token, "Alpha Project", "alpha")
+        await client.emit("on_interaction", event)
+        body = self.submit_text(event)
+        self.assertIn("Created and verified", body)
+        self.assertIn("Data only: no Discord forum rollout is enabled", body)
+        pid = body.split("`")[1]
+        self.assertRegex(pid, r"^p_[0-9a-f]{8}$")
+        with projects_db.connect_closing(self.home / "projects.db") as conn:
+            projects = projects_db.list_projects(conn)
+        self.assertEqual([(p.id, p.slug, p.name, p.primary_path) for p in projects],
+                         [(pid, "alpha", "Alpha Project", str(workspace / "alpha"))])
+        self.assertEqual([(f.path, f.is_primary) for f in projects[0].folders], [(str(workspace / "alpha"), True)])
+        self.assertIn("1 active", await self.click(client, "dhm:v1:projects:list", self.projects_message))
+        # Replaying the consumed modal token changes nothing.
+        replay = self.submit_event(token, "Alpha Project", "alpha")
+        await client.emit("on_interaction", replay)
+        self.assertIn("unavailable", self.submit_text(replay))
+        # A fresh form for the same folder converges to the existing verified record.
+        event = self.submit_event(await self.open_create_form(client), "Alpha Project", "alpha")
+        await client.emit("on_interaction", event)
+        body = self.submit_text(event)
+        self.assertIn("Already registered and verified", body)
+        self.assertIn(pid, body)
+        # Invalid input and unknown folders are refused without writes.
+        for name, folder in (("Bad", "../escape"), ("Bad", "a/b"), ("Bad\x00", "alpha"), ("Bad", "ghost")):
+            event = self.submit_event(await self.open_create_form(client), name, folder)
+            await client.emit("on_interaction", event)
+            self.assertNotIn("verified", self.submit_text(event))
+        # Role revocation denies the panel privately.
+        event = self.submit_event(await self.open_create_form(client), "Other", "beta", has_role=False)
+        await client.emit("on_interaction", event)
+        self.assertIn("unavailable", self.submit_text(event))
+        with projects_db.connect_closing(self.home / "projects.db") as conn:
+            self.assertEqual(len(projects_db.list_projects(conn)), 1)
+
+    async def test_projects_rollout_status_is_data_only_unless_provisioner_verified(self):
+        from hermes_cli import projects_db
+        self.write_root()
+        client = await self.connect(extra={"project_forums": {"enabled": True, "guild_id": GUILD,
+                                                              "category_id": CATEGORY}})
+        await self.wait_for_initial_mount()
+        event = self.submit_event(await self.open_create_form(client), "Alpha Project", "alpha")
+        await client.emit("on_interaction", event)
+        body = self.submit_text(event)
+        self.assertIn("Created and verified", body)
+        self.assertIn("If activated, the native provisioner can pick up eligible projects", body)
+        self.assertNotIn("Data only", body)
+        # An enabled provisioner outside the approved scope is reported as data-only, never claimed.
+        client2 = await self.connect(extra={"project_forums": {"enabled": True, "guild_id": 999,
+                                                               "category_id": CATEGORY}})
+        event = self.submit_event(await self.open_create_form(client2), "Beta Project", "beta")
+        await client2.emit("on_interaction", event)
+        body = self.submit_text(event)
+        self.assertIn("Created and verified", body)
+        self.assertIn("Data only", body)
+        with projects_db.connect_closing(self.home / "projects.db") as conn:
+            self.assertEqual([p.slug for p in projects_db.list_projects(conn)], ["alpha", "beta"])
 
     def bind_tasks(self, **overrides):
         dump(self.directory / "kanban-board.json", {"guild_id": str(GUILD), "forum_id": str(FORUM),

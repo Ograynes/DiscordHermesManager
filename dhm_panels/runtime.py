@@ -6,6 +6,7 @@ import asyncio
 import logging
 from pathlib import Path
 import sqlite3
+from typing import TYPE_CHECKING
 
 from ..dhm_install.cli import PLUGIN_NAME
 from ..dhm_install.discord import API, DiscordAPI, SetupError
@@ -18,11 +19,18 @@ from .kanban_source import approved_board
 from .kanban_tasks import reconcile
 from .model_settings import EditRefused, ModelSettings
 from .modes import Scope, snowflake
+from .project_controls import PROJECT_PREFIX, ProjectControls, projects_panel
+from .project_store import ProjectRefused
 from .routes import Binding, PanelRouter, Surface
+
+if TYPE_CHECKING:
+    from .thread_controls import ThreadControls
 
 log = logging.getLogger(__name__)
 PANEL_STATE = "panels.json"
-_PANEL_SLOTS = {Surface.CONFIG: "config_channel", Surface.KANBAN: "kanban_forum"}
+_PANEL_SLOTS = {Surface.CONFIG: "config_channel", Surface.KANBAN: "kanban_forum",
+                Surface.PROJECTS: "config_channel"}
+_PANEL_LAYOUTS = {Surface.CONFIG: config_panel, Surface.KANBAN: kanban_panel, Surface.PROJECTS: projects_panel}
 _DENIED = "These controls are unavailable here or you do not have the configured role."
 KANBAN_SYNC_SECONDS = 60
 
@@ -38,9 +46,18 @@ def wire_discord(bot, adapter, *, spawn_task):
     if not hasattr(discord.ui, "LayoutView"):
         log.warning("DiscordHermesManager panels require discord.py Components V2 support")
         return
-    runtime = DiscordPanels(bot, discord, get_hermes_home(), plugin_data_dir(PLUGIN_NAME))
+    runtime = DiscordPanels(bot, discord, get_hermes_home(), plugin_data_dir(PLUGIN_NAME),
+                            project_rollout=(adapter.config.extra or {}).get("project_forums"))
     bot.add_listener(runtime.on_interaction, "on_interaction")
     bot.add_listener(runtime.mount, "on_ready")
+    # Project-thread controls need a patched-adapter seam; stock gateways stay fail-closed.
+    try:
+        from .thread_controls import ThreadControls
+        runtime.thread_controls = ThreadControls.attach(runtime, adapter, installation=_installation, layout=_layout)
+        if runtime.thread_controls is None:
+            log.debug("DiscordHermesManager: project thread controls are not wired by this adapter")
+    except (SetupError, OSError) as exc:
+        log.warning("DiscordHermesManager: project thread controls unavailable (%s)", type(exc).__name__)
     # The SDK retries non-idempotent forum POSTs after ambiguous 5xx. Use the
     # existing single-attempt transport, never bypassing a gateway proxy.
     if not resolve_proxy_url(platform_env_var="DISCORD_PROXY"):
@@ -80,7 +97,7 @@ def _bindings(directory, provision):
         raise SetupError("Panel bindings differ from provisioned scope")
     bindings = {}
     for name, receipt in entries.items():
-        if name not in (Surface.CONFIG.value, Surface.KANBAN.value):
+        if name not in _PANEL_SLOTS:
             raise SetupError("Unknown panel binding")
         if receipt is None:  # A POST may have succeeded without a durable receipt.
             continue
@@ -90,7 +107,7 @@ def _bindings(directory, provision):
         thread_id = receipt.get("thread_id")
         # Discord uses the same ID for a forum post and its starter message.
         if ((surface == Surface.KANBAN and thread_id != message_id)
-                or (surface == Surface.CONFIG and thread_id is not None) or message_id in bindings):
+                or (surface != Surface.KANBAN and thread_id is not None) or message_id in bindings):
             raise SetupError("Invalid panel channel binding")
         bindings[message_id] = Binding(Scope(provision["guild_id"], provision[f"{_PANEL_SLOTS[surface]}_id"],
                                              thread_id), surface)
@@ -124,15 +141,31 @@ def _layout(discord, payload):
 
 
 class DiscordPanels:
-    def __init__(self, bot, discord, home: Path, directory: Path):
+    def __init__(self, bot, discord, home: Path, directory: Path, *, project_rollout=None):
         self.bot, self.discord, self.home, self.directory = bot, discord, home, directory
         self.views = HermesViews(home, directory)
         self.config_controls = ConfigControls()
         self.model_settings = ModelSettings(home, directory)
+        self.project_controls = ProjectControls(self, project_rollout)
+        self.thread_controls: ThreadControls | None = None
         self.mentions = discord.AllowedMentions.none()
         self.mount_lock = asyncio.Lock()
         self.task_api: API | None = None
         self.online = False
+
+    def _managed_role(self, role, journal):
+        # The installer-owned gate role: unmanaged, untagged, zero permissions, exact name.
+        return not (role is None or role.managed or role.tags is not None or role.permissions.value
+                    or role.name != role_payload(journal)["name"])
+
+    def _overwrites(self, channel):
+        overwrites = {}
+        for target, permissions in channel.overwrites.items():
+            is_role = isinstance(target, self.discord.Role) or (
+                isinstance(target, self.discord.Object) and target.type is self.discord.Role)
+            allow, deny = permissions.pair()
+            overwrites[str(target.id), is_role] = allow.value, deny.value
+        return overwrites
 
     def _guild(self, provision, journal):
         if (str(getattr(self.bot.user, "id", None)) != provision["bot_id"]
@@ -141,30 +174,23 @@ class DiscordPanels:
         guild = self.bot.get_guild(int(provision["guild_id"]))
         if guild is None or guild.unavailable or str(guild.owner_id) != provision["guild_owner_id"]:
             return None
-        role = guild.get_role(int(provision["admin_role_id"]))
-        if (role is None or role.managed or role.tags is not None or role.permissions.value
-                or role.name != role_payload(journal)["name"]):
+        if not self._managed_role(guild.get_role(int(provision["admin_role_id"])), journal):
             return None
         return guild
 
     def _managed_channel(self, channel, guild, provision, journal, slot):
         kind, name = CHANNELS[slot]
         if (channel is None or str(channel.id) != provision[f"{slot}_id"] or channel.guild.id != guild.id
-                or channel.type.value != kind or str(channel.category_id) != provision["category_id"]
-                or channel.name != name or channel.topic != topic(journal, slot)):
+                or channel.type.value != kind or channel.name != name
+                or (slot != "category" and (str(channel.category_id) != provision["category_id"]
+                                            or channel.topic != topic(journal, slot)))):
             return False
         expected = {
             (provision["guild_id"], True): (0, VIEW_CHANNEL),
             (provision["admin_role_id"], True): (CHANNEL_ACCESS, 0),
             (provision["bot_id"], False): (CHANNEL_ACCESS, 0),
         }
-        overwrites = {}
-        for target, permissions in channel.overwrites.items():
-            is_role = isinstance(target, self.discord.Role) or (
-                isinstance(target, self.discord.Object) and target.type is self.discord.Role)
-            allow, deny = permissions.pair()
-            overwrites[str(target.id), is_role] = allow.value, deny.value
-        return overwrites == expected
+        return self._overwrites(channel) == expected
 
     async def mount(self):
         async with self.mount_lock:
@@ -249,13 +275,14 @@ class DiscordPanels:
                 if not (perms.view_channel and perms.send_messages and perms.read_message_history
                         and (surface != Surface.KANBAN or perms.send_messages_in_threads)):
                     continue
-                view = _layout(self.discord, config_panel() if surface == Surface.CONFIG else kanban_panel())
+                view = _layout(self.discord, _PANEL_LAYOUTS[surface]())
                 entries[surface.value] = None
                 write(state_path, {"scope": provision, "panels": entries})
                 thread = None
                 try:
-                    if surface == Surface.CONFIG:
-                        posted = await channel.send(view=view, allowed_mentions=self.mentions, nonce=journal["nonce"])
+                    if surface != Surface.KANBAN:
+                        nonce = journal["nonce"] + ("p" if surface == Surface.PROJECTS else "")
+                        posted = await channel.send(view=view, allowed_mentions=self.mentions, nonce=nonce)
                         destination = channel
                     else:
                         post = await channel.create_thread(name="Hermes Kanban", view=view,
@@ -277,7 +304,7 @@ class DiscordPanels:
             except (SetupError, self.discord.HTTPException):
                 log.warning("DiscordHermesManager could not verify the %s panel", surface.value)
 
-    def _prepare(self, interaction, config_landing_id=None):
+    def _prepare(self, interaction, config_landing_id=None, *, surface=None):
         install = _installation(self.directory)
         if install is None:
             return None
@@ -301,6 +328,8 @@ class DiscordPanels:
             return None
         if config_landing_id is not None and binding.surface != Surface.CONFIG:
             return None
+        if surface is not None and binding.surface != surface:
+            return None
         if binding.surface == Surface.KANBAN:
             if (not isinstance(channel, self.discord.Thread) or channel.guild.id != guild.id
                     or channel.type != self.discord.ChannelType.public_thread
@@ -319,6 +348,39 @@ class DiscordPanels:
         router = PanelRouter(None, bindings, guild_id=provision["guild_id"], role_id=provision["admin_role_id"],
                              views=self.views)
         return router, raw, observed
+
+    async def check_project_rollout(self, raw, interaction):
+        """Data-vs-rollout status for a saved project. Never raises and never blocks
+        the data-layer save: rollout is only claimed when the native provisioner's
+        configured destination is verified against the provisioned private scope."""
+        if not isinstance(raw, dict) or raw.get("enabled") is not True:
+            return "Data only: no Discord forum rollout is enabled on this gateway."
+        install = _installation(self.directory)
+        if install is None:
+            return "Data only: this profile has no provisioned panel scope."
+        provision, journal = install
+        guild = self._guild(provision, journal)
+        if (guild is None or guild.me is None or guild.me.guild_permissions.administrator
+                or raw.get("guild_id") != guild.id or raw.get("category_id") != int(provision["category_id"])):
+            return "Data only: the enabled native forum provisioner is outside the approved Discord scope."
+        try:
+            category = await asyncio.wait_for(guild.fetch_channel(int(provision["category_id"])), timeout=5)
+        except (TimeoutError, self.discord.HTTPException):
+            return "Data only: the native forum destination could not be verified."
+        if not self._managed_channel(category, guild, provision, journal, "category"):
+            return "Data only: the native forum destination is not the approved private category."
+        if _installation(self.directory) != install or str(interaction.guild_id) != provision["guild_id"]:
+            return "Data only: the panel scope changed during this request."
+        return "If activated, the native provisioner can pick up eligible projects. No Discord forum was confirmed."
+
+    async def reply_to_project_submit(self, interaction, reply):
+        view = _layout(self.discord, reply["data"])
+        try:
+            await interaction.edit_original_response(view=view, allowed_mentions=self.mentions)
+        except self.discord.HTTPException:
+            log.warning("DiscordHermesManager could not deliver a private project result")
+        finally:
+            view.stop()
 
     async def _edit_config(self, interaction):
         selection = self.config_controls.check(interaction)
@@ -355,12 +417,23 @@ class DiscordPanels:
     async def on_interaction(self, interaction):
         data = interaction.data
         custom = data.get("custom_id") if isinstance(data, dict) else None
-        if (interaction.type != self.discord.InteractionType.component or not isinstance(custom, str)
-                or not custom.startswith(PREFIX) or interaction.response.is_done()):
+        if (not isinstance(custom, str) or not custom.startswith(PREFIX) or interaction.response.is_done()
+                or (interaction.type != self.discord.InteractionType.component
+                    and not (interaction.type == self.discord.InteractionType.modal_submit
+                             and custom.startswith(PROJECT_PREFIX)))):
             return
+        # Landing panels and the adapter's thread listener share some custom IDs (e.g. Details).
+        # Never acknowledge a project-thread click from the landing listener, even as a denial.
+        controls = self.thread_controls
+        if controls is not None and isinstance(channel := interaction.channel, self.discord.Thread):
+            scope = controls.pilot.scope
+            if interaction.guild_id == scope.guild_id and channel.parent_id == scope.forum_id:
+                return
         reply = notice(_DENIED)
         try:
-            if custom.startswith(EDITOR_PREFIX):
+            if custom.startswith(PROJECT_PREFIX):
+                reply = await self.project_controls.handle(interaction, custom)
+            elif custom.startswith(EDITOR_PREFIX):
                 if await self._edit_config(interaction):
                     return
             else:
@@ -368,7 +441,8 @@ class DiscordPanels:
                 if prepared is not None:
                     router, raw, observed = prepared
                     if custom.startswith(f"{PREFIX}config:"):
-                        if custom == OPEN_CONFIG and observed.thread_id is None and data.get("component_type") == 2:
+                        if (custom == OPEN_CONFIG and router.bindings.get(str(interaction.message.id)).surface == Surface.CONFIG
+                                and data.get("component_type") == 2):
                             try:
                                 settings = await asyncio.wait_for(asyncio.to_thread(self.model_settings.read), timeout=1.5)
                                 reply = self.config_controls.open(interaction, settings)
@@ -377,7 +451,9 @@ class DiscordPanels:
                     else:
                         # Keep disk/SQLite reads off the gateway loop and leave time for the 3s ACK.
                         reply = await asyncio.wait_for(asyncio.to_thread(router.route, raw, observed), timeout=1.5)
-        except (SetupError, OSError, TimeoutError):
+        except ProjectRefused as exc:
+            reply = notice(str(exc))
+        except (SetupError, OSError, TimeoutError, ImportError, sqlite3.Error):
             reply = notice("The panel is temporarily unavailable.")
         if reply is not None and reply["type"] == 4:
             view = _layout(self.discord, reply["data"])

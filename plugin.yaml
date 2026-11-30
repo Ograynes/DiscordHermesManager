@@ -1,5 +1,5 @@
 name: discord-hermes-manager
-version: 0.1.0
+version: 0.2.0
 description: Provision Discord resources and mount scoped Hermes panels.
 author: Ograynes
 homepage: https://github.com/Ograynes/DiscordHermesManager

@@ -19,6 +19,7 @@ class Surface(str, Enum):
     THREAD = "thread"
     CONFIG = "config"
     KANBAN = "kanban"
+    PROJECTS = "projects"
 
 
 @dataclass(frozen=True)
@@ -137,11 +138,12 @@ class PanelRouter:
     """
 
     def __init__(self, store: ThreadStore | None, bindings: Bindings, *, guild_id: str, role_id: str,
-                 views: Views | None = None, objective_available: bool = False):
+                 views: Views | None = None, objective_available: bool = False, restricted_text: bool = False):
         if not snowflake(guild_id) or not snowflake(role_id) or guild_id == role_id:
             raise ValueError("Configure a guild and its exact non-@everyone role ID")
         self.store, self.bindings, self.guild_id, self.role_id = store, bindings, guild_id, role_id
         self.views, self.objective_available = views, objective_available
+        self.restricted_text = restricted_text
 
     def route(self, raw: Mapping[str, object], observed: Scope | None) -> Response | None:
         """None means not our namespace; an invalid owned interaction is denied privately."""
@@ -202,6 +204,8 @@ class PanelRouter:
                             raise PolicyError("This form is not available. Open Start again.")
                         update = start(state, click.id, click.actor.user_id, *click.fields)
                     elif click.action == Action.MODE and click.mode is not None:
+                        if self.restricted_text and click.mode == Mode.OBJECTIVE:
+                            raise PolicyError("This thread supports text replies only.")
                         update = set_mode(state, click.mode)
                     else:
                         if click.action == Action.RESUME and not self.objective_available:
@@ -213,7 +217,8 @@ class PanelRouter:
         return self._read_view(click, observed)
 
     def _update(self, state: ThreadState) -> MessageCallback:
-        return {"type": 7, "data": thread_panel(state, self.objective_available)}
+        return {"type": 7, "data": thread_panel(state, self.objective_available,
+                                                  restricted_text=self.restricted_text)}
 
     def _read_view(self, click: Click, scope: Scope) -> MessageCallback:
         if self.views is None:

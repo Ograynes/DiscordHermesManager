@@ -1,0 +1,135 @@
+"""Discord controls for registering existing workspaces as Hermes projects."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+import logging
+from pathlib import Path
+import secrets
+import time
+
+from .components import PREFIX, message, notice
+from .project_store import ProjectRefused, create_project, creation_root, project_list
+from .routes import Surface
+
+log = logging.getLogger(__name__)
+PROJECT_PREFIX = f"{PREFIX}projects:"
+LIST = PROJECT_PREFIX + "list"
+CREATE = PROJECT_PREFIX + "create"
+SUBMIT = PROJECT_PREFIX + "submit:"
+
+
+def projects_panel():
+    return message("## Hermes projects\nList projects privately or register an approved workspace for this profile.",
+                   {"type": 1, "components": [
+                       {"type": 2, "style": 2, "label": label, "custom_id": custom, "disabled": False}
+                       for label, custom in (("List projects", LIST), ("Create project", CREATE))
+                   ]})
+
+
+@dataclass(frozen=True)
+class Form:
+    actor: int
+    application: int
+    guild: int
+    channel: int
+    landing: int
+    root: Path
+    deadline: float
+
+
+def _fields(data):
+    fields = {}
+    labels = data.get("components")
+    if not isinstance(labels, list) or len(labels) != 2:
+        return None
+    for label in labels:
+        field = label.get("component") if isinstance(label, dict) and label.get("type") == 18 else None
+        if not isinstance(field, dict) or field.get("type") != 4:
+            return None
+        key, val = field.get("custom_id"), field.get("value")
+        if key not in ("name", "folder") or key in fields or not isinstance(val, str) or not 1 <= len(val) <= 64:
+            return None
+        fields[key] = val
+    return fields["name"], fields["folder"]
+
+
+class ProjectControls:
+    def __init__(self, runtime, rollout):
+        self.runtime, self.rollout = runtime, rollout
+        self.forms: dict[str, Form] = {}
+
+    async def handle(self, interaction, custom):
+        """Return a private reply, or None if the modal/write already acknowledged."""
+        rt, sdk = self.runtime, self.runtime.discord
+        if interaction.type == sdk.InteractionType.modal_submit and custom.startswith(SUBMIT):
+            return await self._submit(interaction, custom)
+        if (interaction.type != sdk.InteractionType.component or custom not in (LIST, CREATE)
+                or interaction.data.get("component_type") != 2
+                or rt._prepare(interaction, surface=Surface.PROJECTS) is None):
+            raise ProjectRefused("These controls are unavailable here or you do not have the configured role.")
+        if custom == LIST:
+            return notice(await asyncio.wait_for(asyncio.to_thread(project_list, rt.home), timeout=1.5))
+        root = await asyncio.wait_for(asyncio.to_thread(
+            creation_root, rt.home, rt.directory, str(interaction.guild_id), str(interaction.channel_id),
+        ), timeout=1.5)
+        if root is None:
+            return notice("Project creation is disabled until an operator configures an approved workspace root.")
+        now = time.monotonic()
+        self.forms = {key: form for key, form in self.forms.items() if form.deadline > now}
+        if len(self.forms) >= 256:
+            return notice("Too many open project forms. Try again in a few minutes.")
+        token = SUBMIT + secrets.token_urlsafe(18)
+        modal = sdk.ui.Modal(title="Create Hermes project", custom_id=token, timeout=300)
+        for key, label, help_text in (
+            ("name", "Project name", None), ("folder", "Existing folder key", "Use the folder name, not a path."),
+        ):
+            modal.add_item(sdk.ui.Label(text=label, description=help_text, component=sdk.ui.TextInput(
+                custom_id=key, min_length=1, max_length=64, required=True,
+            )))
+        self.forms[token] = Form(interaction.user.id, interaction.application_id, interaction.guild_id,
+                                 interaction.channel_id, interaction.message.id, root, now + 300)
+        try:
+            await interaction.response.send_modal(modal)
+        except (sdk.HTTPException, sdk.InteractionResponded):
+            self.forms.pop(token, None)
+            log.warning("DiscordHermesManager could not open the project form")
+        finally:
+            modal.stop()  # Bot-level on_interaction owns submit handling.
+        return None
+
+    async def _submit(self, interaction, custom):
+        rt, sdk = self.runtime, self.runtime.discord
+        form = self.forms.get(custom)
+        fields = _fields(interaction.data)
+        if (form is None or form.deadline <= time.monotonic() or fields is None
+                or (interaction.user.id, interaction.application_id, interaction.guild_id, interaction.channel_id,
+                    getattr(interaction.message, "id", None))
+                != (form.actor, form.application, form.guild, form.channel, form.landing)
+                or rt._prepare(interaction, surface=Surface.PROJECTS) is None):
+            return notice("This project form is unavailable. Open Create project again.")
+        del self.forms[custom]
+        try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+        except (sdk.HTTPException, sdk.InteractionResponded):
+            log.warning("DiscordHermesManager could not acknowledge project creation")
+            return None
+        try:
+            if rt._prepare(interaction, surface=Surface.PROJECTS) is None:
+                raise ProjectRefused("The role or panel scope changed. Open Create project again.")
+            # Do not timeout an acknowledged worker-thread mutation.
+            project_id, created = await asyncio.to_thread(
+                create_project, rt.home, rt.directory, str(form.guild), str(form.channel), form.root, *fields,
+            )
+            saved = "Created and verified" if created else "Already registered and verified"
+            # Data vs rollout: the save is verified above; rollout is only ever
+            # claimed when the native provisioner's destination checks out.
+            rollout = await rt.check_project_rollout(self.rollout, interaction)
+            text = f"{saved} in this Hermes profile (`{project_id}`).\n{rollout}"
+        except ProjectRefused as exc:
+            text = str(exc)
+        except (Exception, SystemExit):
+            text = "Project save could not be verified. Check Desktop before retrying."
+        await rt.reply_to_project_submit(interaction, notice(text))
+        return None

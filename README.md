@@ -1,8 +1,15 @@
 # DiscordHermesManager
 
-Plugin auto-hébergé pour faire de Discord l’interface principale de Hermes. **En développement : le bootstrap, les panneaux natifs et la synchronisation unidirectionnelle des statuts Kanban ne constituent pas encore le produit complet.** Voir [le guide du bootstrap](docs/bootstrap.md) et [le guide des panneaux](docs/runtime-panels.md). N’activez pas le pont dans un profil de production sur la seule base de ces tests.
+Plugin auto-hébergé pour faire de Discord l’interface principale de Hermes. **Version de développement : la v1.0 n’est pas disponible.** Testez uniquement avec un profil et un serveur Discord dédiés. Le bootstrap configure les ressources nécessaires ; le montage des panneaux requiert la passerelle native et les prérequis du guide.
 
-Le [guide de préparation du pilote](docs/pilot.md) permet de tester l’installation et de générer une configuration désactivée à partir d’un profil déjà provisionné, sans démarrer le pont. Le [patch source natif](compat/README.md) est inclus dans ce dépôt, sous [licence MIT](LICENSE).
+```sh
+hermes plugins install https://github.com/Ograynes/DiscordHermesManager --enable
+# Configurer d’abord le token localement, selon docs/bootstrap.md.
+hermes discord-hermes-manager check --guild-id "$GUILD_ID"
+hermes discord-hermes-manager provision --guild-id "$GUILD_ID"
+```
+
+Voir [le guide du bootstrap](docs/bootstrap.md) (dont le mode Communauté et les droits nécessaires), [les panneaux Components V2](docs/runtime-panels.md) et [le pilote du pont natif](docs/pilot.md), désactivé par défaut. Les [patchs natifs](compat/README.md) sont inclus sous [licence MIT](LICENSE).
 
 ## Périmètre de la v1.0
 
@@ -24,4 +31,4 @@ Le mode est sélectionnable par fil avec un menu ; le choix reste après redéma
 
 ### Publication
 
-Les pilotes servent à vérifier la livraison, pas à repousser des fonctions à la v1.1. La v1.0 sera publiée après essai sur une installation vierge, puis vérification du parcours sur un serveur Discord de test : installation répétable, une conversation ancienne et une nouvelle, envoi des deux côtés, permissions, redémarrage, fallback, Kanban, modes et web de secours. Utiliser Conventional Commits et GitHub Actions pour les vérifications reproductibles. Les configurations privées, tokens et historiques ne font pas partie du dépôt.
+La CI vérifie les sommes épinglées, l’application des patchs et les tests hors ligne. Le parcours complet reste à valider avant de taguer la v1.0 : notamment **Objectif**, la reprise de l’historique, le basculement sur les abonnements et le test réel Discord ↔ Hermes. Les configurations privées, tokens et historiques ne font pas partie du dépôt.

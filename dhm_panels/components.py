@@ -138,9 +138,11 @@ _MODE_DESCRIPTIONS = {
 }
 
 
-def thread_panel(state: ThreadState, objective_available: bool) -> Message:
+def thread_panel(state: ThreadState, objective_available: bool, *, restricted_text: bool = False) -> Message:
     revision = state.control_revision
     text = f"## Conversation · {_MODE_LABELS[state.mode]}\n{_MODE_DESCRIPTIONS[state.mode]}"
+    if restricted_text and state.mode == Mode.CHAT:
+        text = "## Conversation · Chat\nText replies only. No agent tools or project writes."
     obj = state.objective
     if state.mode == Mode.OBJECTIVE:
         if obj:
@@ -155,7 +157,7 @@ def thread_panel(state: ThreadState, objective_available: bool) -> Message:
     menu: Select = {"type": 3, "custom_id": custom_id(Action.MODE, revision), "min_values": 1,
                     "max_values": 1, "options": [
                         {"label": label, "value": mode.value, "default": state.mode == mode}
-                        for mode, label in _MODE_LABELS.items()]}
+                        for mode, label in _MODE_LABELS.items() if not restricted_text or mode != Mode.OBJECTIVE]}
     buttons = [button("Refresh", Action.REFRESH, revision), button("Details", Action.DETAILS, revision)]
     rows: list[Row] = [{"type": 1, "components": [menu]}]
     if state.mode == Mode.OBJECTIVE:
