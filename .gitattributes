@@ -1,0 +1,3 @@
+# Preserve pinned bytes and allow the space prefix of blank diff context lines.
+compat/hermes-discord-forum.patch -text whitespace=-blank-at-eol
+compat/LICENSE.hermes-agent -text

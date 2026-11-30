@@ -1,9 +1,10 @@
-"""Opt-in clean-clone smoke test; needs a local private bundle and Hermes PM prerequisites."""
+"""Opt-in clean-clone smoke test using the bundled patch and Hermes PM."""
 
 import argparse
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -13,6 +14,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from dhm_install.discord import DiscordAPI
+from dhm_install.pilot import BASE, PATCH, PATCH_SHA256, UPSTREAM_LICENSE, checked_env
 from dhm_install.provision import setup
 from test_provision_http import Fixture, GUILD, TOKEN
 
@@ -30,7 +32,7 @@ def inventory(root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bundle", type=Path, required=True)
+    parser.add_argument("--bundle", type=Path, help="Exercise an explicit byte-identical bundle override")
     parser.add_argument("--upstream-mirror", type=Path)
     args = parser.parse_args()
     with TemporaryDirectory(prefix="dhm-pilot-smoke-") as name:
@@ -62,8 +64,10 @@ def main():
             return run(sys.executable, "-B", "-m", "dhm_install.pilot", verb, *argv, *extra,
                        cwd=clone, capture=capture, check=check)
 
-        mirror = ("--upstream-mirror", args.upstream_mirror.resolve()) if args.upstream_mirror else ()
-        install_args = ("--bundle", args.bundle.resolve(), "--plugin-ref", ref, *mirror)
+        mirror = ("--upstream-mirror", args.upstream_mirror) if args.upstream_mirror else ()
+        bundle = ("--bundle", args.bundle) if args.bundle else ()
+        pin = ("--plugin-ref", ref)
+        install_args = (*pin, *bundle, *mirror)
         for override, msg in (({"--role-id": GUILD}, "explicit guild and role"),
                               ({"--forum-id": scope["kanban_forum_id"]}, "separate project forum"),
                               ({"--project-id": "pilot-project"}, "immutable Hermes project ID"),
@@ -71,25 +75,63 @@ def main():
             result = cli("install", *install_args, overrides=override, capture=True, check=False)
             assert result.returncode == 1 and msg in result.stderr, result.stderr
             assert not stage.exists()
+
+        def refused(*extra, message):
+            result = cli("install", *extra, capture=True, check=False)
+            assert result.returncode == 1 and message in result.stderr and not stage.exists(), result.stderr
+
+        refused("--plugin-ref", ref[:7], message="exact plugin commit SHA")
+        refused("--plugin-ref", "0" * 40, message="exact requested commit")
+        extra = clone / "unexpected.txt"
+        extra.write_text("dirty clone")
+        refused(*pin, message="clean plugin clone")
+        extra.unlink()
+
         bad_bundle = root / "bad-bundle"
         bad_bundle.mkdir()
-        (bad_bundle / "hermes-discord-forum.patch").write_text("not the pinned patch")
-        result = cli("install", "--bundle", bad_bundle, "--plugin-ref", ref, capture=True, check=False)
-        assert result.returncode == 1 and "checksum" in result.stderr and not stage.exists(), result.stderr
+        bundle_override = (*pin, "--bundle", bad_bundle)
+        refused(*bundle_override, message="Compatibility inputs are missing")
+        shutil.copyfile(clone / "compat" / PATCH, bad_bundle / PATCH)
+        refused(*bundle_override, message="Compatibility inputs are missing")
+        (bad_bundle / UPSTREAM_LICENSE).write_text("not the upstream license")
+        refused(*bundle_override, message="license checksum")
+        (bad_bundle / PATCH).write_text("not the pinned patch")
+        refused(*bundle_override, message="patch checksum")
+        refused(*pin, "--bundle", "compat", message="canonical paths")
+        refused(*pin, "--upstream-mirror", "mirror", message="canonical paths")
+
+        wrong_mirror = root / "wrong-mirror"
+        run("git", "init", "-q", "--bare", wrong_mirror)
+        result = cli("install", *pin, "--upstream-mirror", wrong_mirror, capture=True, check=False)
+        assert result.returncode == 1 and f"Could not fetch pinned upstream commit {BASE}" in result.stderr, result.stderr
+        assert not (stage / "venv").exists() and not (stage / "install-receipt.json").exists()
+        shutil.rmtree(stage)
 
         cli("install", *install_args)
-        assert run("git", "rev-parse", "HEAD", cwd=stage / "hermes-agent", capture=True).stdout.strip() == (
-            "8fc0374447313e276f6b9a2764bfc750190c966a")
-        assert (stage / "hermes-agent/plugins/platforms/discord/forum_bridge_ingress.py").is_file()
+        source = stage / "hermes-agent"
+        assert run("git", "rev-parse", "HEAD", cwd=source, capture=True).stdout.strip() == BASE
+        staged_diff = subprocess.check_output(("git", "diff", "--cached", "--binary", "--full-index"), cwd=source)
+        assert hashlib.sha256(staged_diff).hexdigest() == PATCH_SHA256
+        assert (source / "LICENSE").read_bytes() == (clone / "compat" / UPSTREAM_LICENSE).read_bytes()
         installed = stage / "home/.hermes/profiles/pilot"
-        assert (installed / "plugins/discord-hermes-manager/plugin.yaml").is_file()
+        installed_plugin = installed / "plugins/discord-hermes-manager"
+        assert (installed_plugin / "plugin.yaml").is_file()
+        assert (installed_plugin / "compat" / PATCH).read_bytes() == staged_diff
+        record = json.loads((installed / "plugins/.install-metadata.json").read_text())["discord-hermes-manager"]
+        assert record["pinned"] is True and record["revision"] == ref
+        hermes = (stage / "venv/bin/python", "-m", "hermes_cli.main")
+        env = checked_env(stage)
+        subprocess.run((*hermes, "plugins", "validate", installed_plugin), cwd=source, env=env, check=True)
+        no_token = subprocess.run((*hermes, "discord-hermes-manager", "check", "--guild-id", GUILD),
+                                  cwd=source, env=env, capture_output=True, text=True)
+        assert no_token.returncode == 1 and "Set DHM_DISCORD_BOT_TOKEN privately" in no_token.stderr
         cfg = (installed / "config.yaml").read_text()
         assert "discord-hermes-manager" in cfg and "forum_pilot:" not in cfg and "unrelated:" not in cfg
         assert not (installed / "projects.db").exists()
-        env = installed / ".env"
-        assert not env.exists() or TOKEN not in env.read_text()
+        dotenv = installed / ".env"
+        assert not dotenv.exists() or TOKEN not in dotenv.read_text()
         receipt = json.loads((stage / "install-receipt.json").read_text())
-        assert receipt["plugin_commit"] == ref
+        assert receipt["plugin_commit"] == ref and receipt["hermes_base"] == BASE and receipt["patch_sha256"] == PATCH_SHA256
         result = cli("config", "--dry-run", capture=True)
         preview = stage / "pilot-config.json"
         assert result.stdout == preview.read_text()

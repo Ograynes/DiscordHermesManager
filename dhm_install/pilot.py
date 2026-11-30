@@ -19,9 +19,12 @@ from .state import JOURNAL, SCOPE, SLOTS, provisioned_scope
 
 BASE = "8fc0374447313e276f6b9a2764bfc750190c966a"
 UPSTREAM = "https://github.com/NousResearch/hermes-agent.git"
-PATCH_SHA256 = "fc7df84d1dbc081e555711b4c54dd0a8bc1f22d9f5dfa66bb14069225b475451"
+PATCH_SHA256 = "746e296e2dbbc5a92d25fdba44874eadedd6f32baf46e7be396050d8533df08f"
+LICENSE_SHA256 = "821556e6336796450ab852d375117b48a4887e71d255794fd6318d99982a5ab6"
 PATCH = "hermes-discord-forum.patch"
+UPSTREAM_LICENSE = "LICENSE.hermes-agent"
 REPO = Path(__file__).resolve().parents[1]
+BUNDLED_COMPAT = REPO / "compat"
 IDENTITIES = ("guild_id", "bot_id", "application_id", "guild_owner_id")
 NATIVE_CONFIG_CHECK = """
 import json
@@ -139,26 +142,42 @@ def checked_env(stage: Path) -> dict[str, str]:
 
 
 def command(*args, cwd: Path, env: dict, data: str | None = None, capture: bool = False) -> str:
-    result = subprocess.run(args, cwd=cwd, env=env, text=True, input=data,
+    result = subprocess.run(args, cwd=cwd, env=env, encoding="utf-8", input=data,
                             stdin=subprocess.DEVNULL if data is None else None,
                             stdout=subprocess.PIPE if capture else None, check=True)
     return result.stdout.strip() if capture else ""
 
 
-def checkout_upstream(stage: Path, mirror: Path | None, patch: bytes, env: dict) -> Path:
+def compatibility_inputs(bundle: Path | None) -> tuple[bytes, bytes]:
+    # An explicit override must contain the same reviewed bytes; never fall back.
+    try:
+        directory = owned_path(bundle if bundle is not None else BUNDLED_COMPAT, directory=True)
+        patch = owned_path(directory / PATCH).read_bytes()
+        license_bytes = owned_path(directory / UPSTREAM_LICENSE).read_bytes()
+    except FileNotFoundError:
+        raise SetupError("Compatibility inputs are missing; expected the pinned patch and upstream license.") from None
+    require(hashlib.sha256(patch).hexdigest() == PATCH_SHA256, "Compatibility patch checksum does not match the pin.")
+    require(hashlib.sha256(license_bytes).hexdigest() == LICENSE_SHA256, "Upstream license checksum does not match the pin.")
+    return patch, license_bytes
+
+
+def checkout_upstream(stage: Path, url: str, patch: bytes, license_bytes: bytes, env: dict) -> Path:
     source = stage / "hermes-agent"
     source.mkdir()
-    url = owned_path(mirror, directory=True).as_uri() if mirror else UPSTREAM
 
     def git(*args, capture=False, data=None):
         return command("git", *args, cwd=source, env=env, capture=capture, data=data)
 
     git("init", "-q")
-    git("fetch", "--no-tags", "--depth=1", url, BASE)
+    try:
+        git("fetch", "--no-tags", "--depth=1", url, BASE)
+    except subprocess.CalledProcessError:
+        raise SetupError(f"Could not fetch pinned upstream commit {BASE} from the selected source.") from None
     git("checkout", "--quiet", "--detach", "FETCH_HEAD")
     require(git("rev-parse", "HEAD", capture=True) == BASE and
             not git("status", "--porcelain", "--untracked-files=all", capture=True),
             "Expected the pinned, clean Hermes base checkout.")
+    require((source / "LICENSE").read_bytes() == license_bytes, "The pinned checkout's upstream license differs.")
     options = ("--index", "--whitespace=error", "-")
     git("apply", "--check", *options, data=patch.decode("utf-8"))
     git("apply", *options, data=patch.decode("utf-8"))
@@ -169,22 +188,24 @@ def checkout_upstream(stage: Path, mirror: Path | None, patch: bytes, env: dict)
 def install(args: argparse.Namespace, config: dict, scope_digest: str) -> None:
     require(sys.version_info[:2] == (3, 14), "The pinned Hermes lock requires Python 3.14 for install.")
     require(re.fullmatch(r"[0-9a-f]{40}", args.plugin_ref) is not None, "Use an exact plugin commit SHA.")
-    patch = owned_path(args.bundle / PATCH).read_bytes()
-    require(hashlib.sha256(patch).hexdigest() == PATCH_SHA256, "Compatibility patch checksum does not match the supported bundle.")
     stage = args.stage
+    env = checked_env(stage)
+    # Git's isolated environment points at directories that do not exist yet; the
+    # read-only clone checks need neither a HOME nor a temporary directory.
+    actual_ref = command("git", "rev-parse", "HEAD", cwd=REPO, env=env, capture=True)
+    status = command("git", "status", "--porcelain", "--untracked-files=all", cwd=REPO, env=env, capture=True)
+    require(actual_ref == args.plugin_ref and not status, "Run from a clean plugin clone at the exact requested commit.")
+    patch, license_bytes = compatibility_inputs(args.bundle)
+    url = owned_path(args.upstream_mirror, directory=True).as_uri() if args.upstream_mirror is not None else UPSTREAM
     try:
         stage.mkdir(mode=0o700)  # Exclusive: no resume, overlay, or replacement of an existing profile.
     except FileExistsError:
         raise SetupError("The stage already exists; choose a new disposable path.") from None
     for path in (stage / "home", stage / "tmp"):
         path.mkdir(mode=0o700)
-    env = checked_env(stage)
     profile = Path(env["HERMES_HOME"])
     profile.mkdir(parents=True, mode=0o700)
-    actual_ref = command("git", "rev-parse", "HEAD", cwd=REPO, env=env, capture=True)
-    status = command("git", "status", "--porcelain", "--untracked-files=all", cwd=REPO, env=env, capture=True)
-    require(actual_ref == args.plugin_ref and not status, "Run from a clean plugin clone at the exact requested commit.")
-    source = checkout_upstream(stage, args.upstream_mirror, patch, env)
+    source = checkout_upstream(stage, url, patch, license_bytes, env)
     bootstrap_python = getattr(sys, "_base_executable", sys.executable)
     venv = stage / "venv"
     command(bootstrap_python, "-m", "pm.build_env", "--source", source, "--out", venv,
@@ -226,7 +247,7 @@ def main() -> int:
         cmd.add_argument("--forum-id", required=True, help="Operator-selected project forum ID (not Kanban)")
         cmd.add_argument("--project-id", required=True, help="Exact active Hermes project ID in the source profile")
         if verb == "install":
-            cmd.add_argument("--bundle", type=Path, required=True, help="Private compatibility bundle directory")
+            cmd.add_argument("--bundle", type=Path, help="Directory containing byte-identical pinned patch and upstream license files (default: checkout's compat/)")
             cmd.add_argument("--plugin-ref", required=True, help="Commit of this clean plugin clone")
             cmd.add_argument("--upstream-mirror", type=Path, help="Trusted local Git mirror of the pinned upstream base")
         else:
