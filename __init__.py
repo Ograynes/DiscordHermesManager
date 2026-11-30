@@ -11,4 +11,7 @@ def register(ctx):
         setup_fn=configure_parser,
         handler_fn=run,
     )
-    ctx.register_platform_handler("discord", wire_discord)
+    def connect_discord(bot, adapter):
+        wire_discord(bot, adapter, spawn_task=ctx.spawn_task)
+
+    ctx.register_platform_handler("discord", connect_discord)

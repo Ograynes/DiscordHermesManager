@@ -1,6 +1,6 @@
 # DiscordHermesManager
 
-Plugin auto-hébergé pour faire de Discord l’interface principale de Hermes. **En développement : le bootstrap et les panneaux natifs Configuration et Kanban en lecture seule ne constituent pas encore le produit complet.** Voir [le guide du bootstrap](docs/bootstrap.md) et [le guide des panneaux](docs/runtime-panels.md). N’activez pas le pont dans un profil de production sur la seule base de ces tests.
+Plugin auto-hébergé pour faire de Discord l’interface principale de Hermes. **En développement : le bootstrap, les panneaux natifs et la synchronisation unidirectionnelle des statuts Kanban ne constituent pas encore le produit complet.** Voir [le guide du bootstrap](docs/bootstrap.md) et [le guide des panneaux](docs/runtime-panels.md). N’activez pas le pont dans un profil de production sur la seule base de ces tests.
 
 Le [guide de préparation du pilote](docs/pilot.md) permet de tester l’installation et de générer une configuration désactivée à partir d’un profil déjà provisionné, sans démarrer le pont. Le [patch source natif](compat/README.md) est inclus dans ce dépôt, sous [licence MIT](LICENSE).
 

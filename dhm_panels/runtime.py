@@ -5,13 +5,16 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
+import sqlite3
 
 from ..dhm_install.cli import PLUGIN_NAME
-from ..dhm_install.discord import SetupError
+from ..dhm_install.discord import API, DiscordAPI, SetupError
 from ..dhm_install.provision import (CHANNELS, CHANNEL_ACCESS, VIEW_CHANNEL, role_payload, topic)
 from ..dhm_install.state import SCOPE, SLOTS, locked, open_journal, read, write
 from .components import PREFIX, config_panel, kanban_panel, notice
 from .hermes_views import HermesViews
+from .kanban_source import approved_board
+from .kanban_tasks import reconcile
 from .modes import Scope, snowflake
 from .routes import Binding, PanelRouter, Surface
 
@@ -19,12 +22,14 @@ log = logging.getLogger(__name__)
 PANEL_STATE = "panels.json"
 _PANEL_SLOTS = {Surface.CONFIG: "config_channel", Surface.KANBAN: "kanban_forum"}
 _DENIED = "These controls are unavailable here or you do not have the configured role."
+KANBAN_SYNC_SECONDS = 60
 
 
-def wire_discord(bot, _adapter):
+def wire_discord(bot, adapter, *, spawn_task):
     # Hermes calls this after first READY and again for a rebuilt native client.
     # Neither registering the plugin nor running its bootstrap requires the SDK.
     import discord
+    from gateway.platforms.base import resolve_proxy_url
     from hermes_constants import get_hermes_home
     from plugins.plugin_storage import plugin_data_dir
 
@@ -34,8 +39,22 @@ def wire_discord(bot, _adapter):
     runtime = DiscordPanels(bot, discord, get_hermes_home(), plugin_data_dir(PLUGIN_NAME))
     bot.add_listener(runtime.on_interaction, "on_interaction")
     bot.add_listener(runtime.mount, "on_ready")
+    # The SDK retries non-idempotent forum POSTs after ambiguous 5xx. Use the
+    # existing single-attempt transport, never bypassing a gateway proxy.
+    if not resolve_proxy_url(platform_env_var="DISCORD_PROXY"):
+        try:
+            runtime.task_api = DiscordAPI(adapter.config.token or "")
+        except SetupError:
+            log.warning("DiscordHermesManager: Kanban task transport unavailable")
+    if runtime.task_api is not None:
+        bot.add_listener(runtime.sync_on_ready, "on_ready")
+        bot.add_listener(runtime.sync_on_ready, "on_resumed")
+        bot.add_listener(runtime.sync_offline, "on_disconnect")
+        spawn_task(runtime.poll_kanban(), name="dhm-kanban-tasks")
     if bot.is_ready():
         asyncio.get_running_loop().create_task(runtime.mount())
+        if runtime.task_api is not None:
+            spawn_task(runtime.sync_on_ready(), name="dhm-kanban-initial")
 
 
 def _installation(directory):
@@ -98,10 +117,12 @@ def _layout(discord, payload):
 
 class DiscordPanels:
     def __init__(self, bot, discord, home: Path, directory: Path):
-        self.bot, self.discord, self.directory = bot, discord, directory
+        self.bot, self.discord, self.home, self.directory = bot, discord, home, directory
         self.views = HermesViews(home, directory)
         self.mentions = discord.AllowedMentions.none()
         self.mount_lock = asyncio.Lock()
+        self.task_api: API | None = None
+        self.online = False
 
     def _guild(self, provision, journal):
         if (str(getattr(self.bot.user, "id", None)) != provision["bot_id"]
@@ -152,6 +173,55 @@ class DiscordPanels:
                     await self._mount(guild, provision, journal)
             except (SetupError, OSError, self.discord.HTTPException):
                 log.warning("DiscordHermesManager could not mount panels; check local state and Discord access")
+
+    async def sync_offline(self):
+        self.online = False
+
+    async def sync_on_ready(self):
+        self.online = True
+        await self.sync_kanban()
+
+    async def poll_kanban(self):
+        while not self.bot.is_closed():
+            await asyncio.sleep(KANBAN_SYNC_SECONDS)
+            if not self.bot.is_closed():
+                await self.sync_kanban()
+
+    async def sync_kanban(self):
+        from gateway.platforms.base import resolve_proxy_url
+
+        async with self.mount_lock:
+            try:
+                if self.task_api is None or not self.online or resolve_proxy_url(platform_env_var="DISCORD_PROXY"):
+                    return
+                install = _installation(self.directory)
+                if install is None:
+                    return
+                provision, journal = install
+                scope = Scope(provision["guild_id"], provision["kanban_forum_id"])
+                if approved_board(self.directory, scope, for_tasks=True) is None:
+                    return
+
+                async def fetch_forum():
+                    guild = self._guild(provision, journal)
+                    if (not self.online or self.bot.is_closed() or guild is None or guild.me is None
+                            or guild.me.guild_permissions.administrator
+                            or resolve_proxy_url(platform_env_var="DISCORD_PROXY")
+                            or _installation(self.directory) != install):
+                        raise SetupError("Kanban installation is not available")
+                    forum = await guild.fetch_channel(int(scope.parent_id))
+                    if not self.online or not self._managed_channel(forum, guild, provision, journal, "kanban_forum"):
+                        raise SetupError("Managed Kanban forum privacy has drifted")
+                    perms = forum.permissions_for(guild.me)
+                    if not (perms.view_channel and perms.send_messages and perms.read_message_history
+                            and perms.send_messages_in_threads and perms.manage_threads):
+                        raise SetupError("Missing Kanban forum permissions")
+                    return guild, forum
+
+                with locked(self.directory):
+                    await reconcile(self.directory, self.home, provision, journal["nonce"], self.task_api, fetch_forum)
+            except (SetupError, OSError, ImportError, AttributeError, sqlite3.Error, self.discord.DiscordException):
+                log.warning("DiscordHermesManager could not sync Kanban task cards; check board, private forum and state")
 
     async def _mount(self, guild, provision, journal):
         entries, _ = _bindings(self.directory, provision)

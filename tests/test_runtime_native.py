@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import closing
+from copy import deepcopy
 import importlib.util
 import json
 import os
@@ -35,11 +36,16 @@ if os.environ.get("DHM_TEST_NATIVE") == "1":
     plugin = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = plugin
     spec.loader.exec_module(plugin)
+    from dhm_native_fixture.dhm_install.discord import DiscordAPI
+    from dhm_native_fixture.dhm_install.provision import KANBAN_TAGS
+    from dhm_native_fixture.dhm_panels import runtime
 
 
 GUILD, BOT, APP, OWNER, ROLE, CATEGORY, CONFIG, FORUM = range(10, 18)
 CONFIG_MESSAGE, KANBAN_THREAD = 30, 31
 NONCE = "1234567890abcdef12345678"
+BOARD = "private-project"
+TASK_STATE = "kanban-tasks.json"
 
 
 def dump(path, payload):
@@ -86,8 +92,85 @@ class FakeBot:
     def is_ready(self):
         return self.ready
 
+    def is_closed(self):
+        return False
+
     def get_guild(self, gid):
         return self.guild if gid == self.guild.id else None
+
+
+class TaskREST:
+    """In-memory Discord through the real single-attempt HTTPS connector seam."""
+
+    def __init__(self, directory):
+        self.state = directory / TASK_STATE
+        self.requests, self.posts = [], {}
+        self.create_failure = None
+        self.bad_starter = False
+        self.ignore_patch = False
+        self.lose_patch_receipt = False
+
+    def connect(self, host, port, *, timeout):
+        assert host == "discord.com" and port == 443 and timeout > 0
+        conn = NS(close=lambda: None)
+
+        def request(method, path, body, headers):
+            assert headers["Authorization"] == "Bot fixture-not-a-real-discord-token"
+            status, data = self.respond(method, path, json.loads(body) if body else None)
+            payload = json.dumps(data).encode()
+            conn.response = NS(status=status, read=lambda size: payload[:size])
+
+        conn.request = request
+        conn.getresponse = lambda: conn.response
+        return conn
+
+    def respond(self, method, path, payload):
+        self.requests.append((method, path, deepcopy(payload)))
+        if method == "POST":
+            assert path == f"/api/v10/channels/{FORUM}/threads"
+            # Intent reached disk before the actual HTTP write, not at receipt time.
+            key = payload["name"].split()[-1]
+            assert json.loads(self.state.read_text())["tasks"][key] is None
+            if self.create_failure == "not_committed":
+                return 502, {}
+            tid = str(1000 + len(self.posts))
+            channel = {"id": tid, "guild_id": str(GUILD), "parent_id": str(FORUM), "owner_id": str(BOT),
+                       "type": 11, "name": payload["name"], "applied_tags": payload["applied_tags"],
+                       "thread_metadata": {"archived": False, "locked": False}}
+            starter = {"id": tid, "channel_id": tid, "author": {"id": str(BOT)}, **payload["message"]}
+            self.posts[tid] = (channel, starter)
+            if self.create_failure == "committed":
+                return 502, {}
+            return 201, {**channel, "message": starter}
+
+        parts = path.split("/")
+        assert parts[:4] == ["", "api", "v10", "channels"]
+        tid = parts[4]
+        if tid not in self.posts:
+            return 404, {}
+        channel, starter = self.posts[tid]
+        if method == "PATCH":
+            assert len(parts) == 5
+            if not self.ignore_patch:
+                channel["thread_metadata"]["archived"] = payload["archived"]
+                if "applied_tags" in payload:
+                    channel["applied_tags"] = payload["applied_tags"]
+            if self.lose_patch_receipt:
+                return 502, {}
+            # The write receipt claims success even if the actual readback disagrees.
+            return 200, {**channel, **payload}
+        if parts[5:]:
+            assert parts[5:] == ["messages", tid]
+            return 200, {**starter, "author": {"id": "999"}} if self.bad_starter else starter
+        return 200, channel
+
+    def find(self, archived):
+        return [NS(id=int(channel["id"]), parent_id=int(channel["parent_id"]),
+                   owner_id=int(channel["owner_id"]), name=channel["name"])
+                for channel, _ in self.posts.values() if channel["thread_metadata"]["archived"] == archived]
+
+    def writes(self):
+        return [request for request in self.requests if request[0] in {"POST", "PATCH"}]
 
 
 @unittest.skipUnless(os.environ.get("DHM_TEST_NATIVE") == "1", "requires local Hermes and discord.py")
@@ -129,6 +212,11 @@ class NativeRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.forum = self.channel(FORUM, "kanban_forum", "kanban", discord.ChannelType.forum)
         self.guild.get_channel = {CONFIG: self.config, FORUM: self.forum}.get
         self.guild.fetch_channel = AsyncMock(side_effect=self.guild.get_channel)
+        self.rest = TaskREST(self.directory)
+        self.guild.active_threads = AsyncMock(side_effect=lambda: self.rest.find(False))
+        self.tag_ids = {name: 50 + i for i, name in enumerate(KANBAN_TAGS)}
+        self.forum.available_tags = [NS(id=tid, name=name, moderated=False) for name, tid in self.tag_ids.items()]
+        self.forum.archived_threads = self.archived_threads
         self.thread = Mock(spec=discord.Thread)
         self.thread.id, self.thread.guild, self.thread.parent_id = KANBAN_THREAD, self.guild, FORUM
         self.thread.type = discord.ChannelType.public_thread
@@ -142,6 +230,11 @@ class NativeRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def reset_home(self, token):
         reset_hermes_home_override(token)
 
+    async def archived_threads(self, *, limit):
+        self.assertIsNone(limit)
+        for thread in self.rest.find(True):
+            yield thread
+
     def channel(self, cid, slot, name, channel_type):
         access = discord.PermissionOverwrite(view_channel=True, send_messages=True,
                                              read_message_history=True, send_messages_in_threads=True)
@@ -149,7 +242,7 @@ class NativeRuntimeTests(unittest.IsolatedAsyncioTestCase):
                   topic=f"[discord-hermes-manager:v1:{NONCE}:{slot}]",
                   overwrites={discord.Object(GUILD, type=discord.Role): discord.PermissionOverwrite(view_channel=False),
                               self.role: access, discord.Object(BOT, type=discord.User): access},
-                  permissions_for=lambda _member: access.pair()[0])
+                  permissions_for=lambda member: access.pair()[0] | member.guild_permissions)
 
     def message(self, mid, channel):
         return NS(id=mid, channel=channel, author=NS(id=BOT), flags=discord.MessageFlags(components_v2=True))
@@ -160,12 +253,13 @@ class NativeRuntimeTests(unittest.IsolatedAsyncioTestCase):
         plugin.register(PluginContext(manifest=manifest, manager=manager))
         self.assertEqual(len(manager.get_platform_handler_factories("discord")), 1)
         client = FakeBot(self.guild)
-        adapter = native.DiscordAdapter(PlatformConfig(enabled=True, token="fixture-not-a-token", extra={}))
+        adapter = native.DiscordAdapter(PlatformConfig(enabled=True, token="fixture-not-a-real-discord-token", extra={}))
         self.addAsyncCleanup(adapter._cancel_bot_task)
         adapter._slash_commands = False
         with (patch("hermes_cli.plugins.get_plugin_manager", return_value=manager),
               patch.object(native.commands, "Bot", return_value=client),
               patch.object(native.discord.opus, "is_loaded", return_value=True),
+              patch.object(runtime, "DiscordAPI", side_effect=lambda token: DiscordAPI(token, connection=self.rest.connect)),
               patch.object(adapter, "_acquire_platform_lock", return_value=True),
               patch.object(adapter, "_resolve_allowed_usernames", new_callable=AsyncMock),
               patch.object(adapter, "_run_post_connect_initialization", new_callable=AsyncMock),
@@ -295,3 +389,156 @@ class NativeRuntimeTests(unittest.IsolatedAsyncioTestCase):
         await client.emit("on_ready")
         self.config.send.assert_awaited_once()
         self.assertIn("unavailable", await self.click(client, "dhm:v1:config:0", self.config_message))
+
+    def bind_tasks(self, **overrides):
+        dump(self.directory / "kanban-board.json", {"guild_id": str(GUILD), "forum_id": str(FORUM),
+                                                    "board": BOARD, "sync_tasks": True, **overrides})
+
+    def make_task(self, board=BOARD, **kwargs):
+        if board != kb.DEFAULT_BOARD and not kb.board_exists(board):
+            kb.create_board(board)
+        with closing(connect_board(board=board)) as conn:
+            return kb.create_task(conn, title="private title @everyone", body="secret-body with <@42>",
+                                  board=board, **kwargs)
+
+    def receipts(self):
+        path = self.directory / TASK_STATE
+        return json.loads(path.read_text())["tasks"] if path.exists() else {}
+
+    async def test_task_cards_sync_on_startup_and_poll_with_native_status(self):
+        self.guild.me.guild_permissions = discord.Permissions(manage_threads=True)
+        self.bind_tasks()
+        main = self.make_task()
+        other = self.make_task(triage=True)
+        self.make_task(kb.DEFAULT_BOARD, triage=True)
+        self.make_task("unapproved", triage=True)
+        kb.set_current_board("unapproved")
+        with patch.object(runtime, "KANBAN_SYNC_SECONDS", 0.03):
+            client = await self.connect()
+
+            async def wait_for(predicate):
+                async with asyncio.timeout(3):
+                    while not predicate():
+                        await asyncio.sleep(0.005)
+
+            # Initial sync starts on connect, without another READY event.
+            await wait_for(lambda: len(self.receipts()) == 2 and all(self.receipts().values()))
+            posts = self.rest.writes()
+            self.assertEqual([method for method, _, _ in posts], ["POST", "POST"])
+            self.assertEqual({tuple(payload["applied_tags"]) for _, _, payload in posts},
+                             {(str(self.tag_ids["ready"]),), (str(self.tag_ids["triage"]),)})
+            for _, _, payload in posts:
+                self.assertRegex(payload["name"], r"^Hermes task · [0-9a-f]{32}$")
+                self.assertEqual(payload["message"]["flags"], 1 << 15)
+                self.assertEqual(payload["message"]["allowed_mentions"], {"parse": []})
+                for private in (main, other, BOARD, "private title", "secret-body", "@everyone", "<@42>"):
+                    self.assertNotIn(private, json.dumps(payload))
+            key, before = next((key, row) for key, row in self.receipts().items() if row["status"] == "ready")
+            tid = before["thread_id"]
+            self.assertIn(("GET", f"/api/v10/channels/{tid}/messages/{tid}", None), self.rest.requests)
+            with closing(connect_board(board=BOARD)) as conn:
+                self.assertTrue(kb.block_task(conn, main, reason="secret reason"))
+            # No fake gateway READY was emitted; the actual polling lifecycle sees the commit.
+            await wait_for(lambda: self.receipts()[key]["status"] == "blocked")
+            self.assertEqual(self.receipts()[key]["thread_id"], tid)
+            self.assertEqual(self.rest.posts[tid][0]["applied_tags"], [str(self.tag_ids["blocked"])])
+            with closing(connect_board(board=BOARD)) as conn:
+                self.assertTrue(kb.archive_task(conn, main))
+            await wait_for(lambda: self.receipts()[key]["status"] == "archived")
+            self.assertTrue(self.rest.posts[tid][0]["thread_metadata"]["archived"])
+            await client.emit("on_ready")
+            self.assertEqual([m for m, _, _ in self.rest.writes()], ["POST", "POST", "PATCH", "PATCH"])
+
+    async def test_task_sync_denies_unapproved_board_and_permission_drift(self):
+        self.guild.me.guild_permissions = discord.Permissions(manage_threads=True)
+        main = self.make_task()
+        self.make_task(kb.DEFAULT_BOARD)
+        self.make_task("not-approved")
+        self.bind_tasks(sync_tasks=False)
+        client = await self.connect()
+        await client.emit("on_ready")
+        self.assertEqual(self.rest.requests, [])
+        for overrides in ({"board": "default"}, {"forum_id": "998"}, {"guild_id": "999"}, {"board": "missing"}):
+            self.bind_tasks(**overrides)
+            await client.emit("on_ready")
+            self.assertEqual(self.rest.requests, [])
+        self.bind_tasks()
+        await client.emit("on_ready")
+        self.assertEqual(len(self.receipts()), 1)
+        self.assertEqual(len(self.rest.writes()), 1)
+        self.bind_tasks(board="not-approved")  # No automatic rebind of a used forum.
+        await client.emit("on_ready")
+        self.assertEqual(len(self.rest.writes()), 1)
+        self.bind_tasks()
+        with closing(connect_board(board=BOARD)) as conn:
+            self.assertTrue(kb.block_task(conn, main, reason="private"))
+        # A changed private ACL and loss of a required effective permission both stop task writes.
+        exact = self.forum.overwrites.copy()
+        self.forum.overwrites.pop(self.role)
+        await client.emit("on_ready")
+        self.assertEqual(len(self.rest.writes()), 1)
+        self.forum.overwrites = exact
+        self.guild.me.guild_permissions = discord.Permissions.none()
+        await client.emit("on_ready")
+        self.assertEqual(len(self.rest.writes()), 1)
+        self.guild.me.guild_permissions = discord.Permissions(manage_threads=True)
+        self.forum.available_tags[0].moderated = True
+        await client.emit("on_ready")
+        self.assertEqual(len(self.rest.writes()), 1)
+        self.forum.available_tags[0].moderated = False
+        self.rest.ignore_patch = True
+        await client.emit("on_resumed")
+        self.assertEqual(len(self.rest.writes()), 2)
+        self.assertEqual(next(iter(self.receipts().values()))["status"], "ready")
+        self.rest.ignore_patch = False
+        await client.emit("on_ready")
+        self.assertEqual(next(iter(self.receipts().values()))["status"], "blocked")
+        self.assertEqual([m for m, _, _ in self.rest.writes()], ["POST", "PATCH", "PATCH"])
+
+        # If a PATCH commits but its receipt is lost, a native reversion to the
+        # last confirmed status must still trigger a fresh observation.
+        self.rest.lose_patch_receipt = True
+        with closing(connect_board(board=BOARD)) as conn:
+            self.assertTrue(kb.unblock_task(conn, main))
+        await client.emit("on_ready")
+        receipt = next(iter(self.receipts().values()))
+        self.assertEqual(receipt["status"], "blocked")
+        self.assertTrue(receipt["needs_readback"])
+        remote = self.rest.posts[receipt["thread_id"]][0]
+        self.assertEqual(remote["applied_tags"], [str(self.tag_ids["ready"])])
+        self.rest.lose_patch_receipt = False
+        with closing(connect_board(board=BOARD)) as conn:
+            self.assertTrue(kb.block_task(conn, main, reason="private", kind="needs_input"))
+            self.assertEqual(kb.get_task(conn, main).status, "blocked")
+        await client.emit("on_ready")
+        self.assertEqual(remote["applied_tags"], [str(self.tag_ids["blocked"])])
+        self.assertNotIn("needs_readback", next(iter(self.receipts().values())))
+
+    async def test_task_create_ambiguous_never_retries_and_recovers_verified_archived_post(self):
+        self.guild.me.guild_permissions = discord.Permissions(manage_threads=True)
+        self.bind_tasks()
+        task = self.make_task()
+        self.rest.create_failure = "not_committed"
+        client = await self.connect()
+        await client.emit("on_ready")
+        self.assertEqual(len(self.rest.writes()), 1)
+        self.assertEqual(list(self.receipts().values()), [None])
+        await client.emit("on_disconnect")
+        self.rest.create_failure = "committed"
+        self.make_task(triage=True)
+        rebuilt = await self.connect()
+        await rebuilt.emit("on_ready")
+        self.assertEqual([m for m, _, _ in self.rest.writes()], ["POST", "POST"])
+        self.assertEqual(list(self.receipts().values()), [None, None])
+        tid = next(iter(self.rest.posts))
+        self.rest.posts[tid][0]["thread_metadata"]["archived"] = True
+        self.rest.bad_starter = True
+        await rebuilt.emit("on_ready")
+        self.assertEqual(list(self.receipts().values()), [None, None])
+        self.rest.bad_starter = False
+        await rebuilt.emit("on_resumed")
+        self.assertEqual(len(self.rest.writes()), 2)
+        receipts = [r for r in self.receipts().values() if r]
+        self.assertEqual(receipts, [{"thread_id": tid, "status": "triage", "tag_id": str(self.tag_ids["triage"])}])
+        with closing(connect_board(board=BOARD)) as conn:
+            self.assertEqual(kb.get_task(conn, task).status, "ready")
