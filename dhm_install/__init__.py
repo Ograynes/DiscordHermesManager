@@ -1,0 +1,1 @@
+"""Standalone DiscordHermesManager setup implementation."""
