@@ -1,6 +1,6 @@
 # Install the provisioning bootstrap
 
-The bootstrap command installs the Discord server layout only. It does not start a bot gateway, post panels, import chats, assign roles, activate the native Hermes Discord adapter, or enable agent actions by itself. A separately configured gateway can mount the [read-only runtime panels](runtime-panels.md).
+The bootstrap command installs the Discord server layout only. It does not start a bot gateway, post panels, import chats, assign roles, activate the native Hermes Discord adapter, or enable agent actions by itself. A separately configured gateway can mount the [runtime panels](runtime-panels.md).
 
 ## Prerequisites
 

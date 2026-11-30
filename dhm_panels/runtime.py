@@ -1,4 +1,4 @@
-"""Native discord.py bridge for the two read-only landing panels."""
+"""Native discord.py bridge for the scoped landing panels."""
 
 from __future__ import annotations
 
@@ -12,9 +12,11 @@ from ..dhm_install.discord import API, DiscordAPI, SetupError
 from ..dhm_install.provision import (CHANNELS, CHANNEL_ACCESS, VIEW_CHANNEL, role_payload, topic)
 from ..dhm_install.state import SCOPE, SLOTS, locked, open_journal, read, write
 from .components import PREFIX, config_panel, kanban_panel, notice
+from .config_controls import EDITOR_PREFIX, OPEN_CONFIG, ConfigControls
 from .hermes_views import HermesViews
 from .kanban_source import approved_board
 from .kanban_tasks import reconcile
+from .model_settings import EditRefused, ModelSettings
 from .modes import Scope, snowflake
 from .routes import Binding, PanelRouter, Surface
 
@@ -96,8 +98,7 @@ def _bindings(directory, provision):
 
 
 def _layout(discord, payload):
-    # Only these published landing/reply primitives are mounted. No modal,
-    # select menu, or default discord.py callback handles a state change.
+    # The Bot-level listener, not discord.py's view callbacks, dispatches controls.
     view = discord.ui.LayoutView(timeout=None)
     for container in payload["components"]:
         children = []
@@ -109,6 +110,13 @@ def _layout(discord, payload):
                     label=child["label"], custom_id=child["custom_id"], disabled=child["disabled"],
                     style=discord.ButtonStyle(child["style"]),
                 ) for child in item["components"])))
+            elif item["type"] == 1 and len(item["components"]) == 1 and item["components"][0]["type"] == 3:
+                select = item["components"][0]
+                children.append(discord.ui.ActionRow(discord.ui.Select(
+                    custom_id=select["custom_id"], placeholder=select.get("placeholder"),
+                    min_values=select["min_values"], max_values=select["max_values"],
+                    options=[discord.SelectOption(**option) for option in select["options"]],
+                )))
             else:
                 raise ValueError("Unsupported native panel component")
         view.add_item(discord.ui.Container(*children))
@@ -119,6 +127,8 @@ class DiscordPanels:
     def __init__(self, bot, discord, home: Path, directory: Path):
         self.bot, self.discord, self.home, self.directory = bot, discord, home, directory
         self.views = HermesViews(home, directory)
+        self.config_controls = ConfigControls()
+        self.model_settings = ModelSettings(home, directory)
         self.mentions = discord.AllowedMentions.none()
         self.mount_lock = asyncio.Lock()
         self.task_api: API | None = None
@@ -267,7 +277,7 @@ class DiscordPanels:
             except (SetupError, self.discord.HTTPException):
                 log.warning("DiscordHermesManager could not verify the %s panel", surface.value)
 
-    def _prepare(self, interaction):
+    def _prepare(self, interaction, config_landing_id=None):
         install = _installation(self.directory)
         if install is None:
             return None
@@ -286,8 +296,10 @@ class DiscordPanels:
         if provision["admin_role_id"] not in roles:
             return None
         _, bindings = _bindings(self.directory, provision)
-        binding = bindings.get(str(msg.id))
+        binding = bindings.get(str(config_landing_id if config_landing_id is not None else msg.id))
         if binding is None or binding.scope.channel_id != str(channel.id):
+            return None
+        if config_landing_id is not None and binding.surface != Surface.CONFIG:
             return None
         if binding.surface == Surface.KANBAN:
             if (not isinstance(channel, self.discord.Thread) or channel.guild.id != guild.id
@@ -308,6 +320,38 @@ class DiscordPanels:
                              views=self.views)
         return router, raw, observed
 
+    async def _edit_config(self, interaction):
+        selection = self.config_controls.check(interaction)
+        if selection is None:
+            return False
+        token, editor, operation, option = selection
+        if self._prepare(interaction, editor.landing_id) is None or not self.config_controls.claim(token):
+            return False
+        # ACK privately before any mutation. A timed-out to_thread write would
+        # keep running after an error reply, so don't time out acknowledged writes.
+        try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+        except (self.discord.HTTPException, self.discord.InteractionResponded):
+            log.warning("DiscordHermesManager could not acknowledge a configuration edit")
+            return True
+        try:
+            if self._prepare(interaction, editor.landing_id) is None:
+                raise EditRefused(_DENIED)
+            await asyncio.to_thread(self.model_settings.apply, editor.revision, operation, option)
+            result = "Saved and verified for this Hermes profile. Open Configuration again to make another change."
+        except EditRefused as exc:
+            result = str(exc)
+        except (Exception, SystemExit):
+            result = "The change could not be confirmed. Check Desktop before retrying."
+        view = _layout(self.discord, notice(result)["data"])
+        try:
+            await interaction.edit_original_response(view=view, allowed_mentions=self.mentions)
+        except self.discord.HTTPException:
+            log.warning("DiscordHermesManager could not deliver a private configuration result")
+        finally:
+            view.stop()
+        return True
+
     async def on_interaction(self, interaction):
         data = interaction.data
         custom = data.get("custom_id") if isinstance(data, dict) else None
@@ -316,11 +360,23 @@ class DiscordPanels:
             return
         reply = notice(_DENIED)
         try:
-            prepared = self._prepare(interaction)
-            if prepared is not None:
-                router, raw, observed = prepared
-                # Keep disk/SQLite reads off the gateway loop and leave time for the 3s ACK.
-                reply = await asyncio.wait_for(asyncio.to_thread(router.route, raw, observed), timeout=1.5)
+            if custom.startswith(EDITOR_PREFIX):
+                if await self._edit_config(interaction):
+                    return
+            else:
+                prepared = self._prepare(interaction)
+                if prepared is not None:
+                    router, raw, observed = prepared
+                    if custom.startswith(f"{PREFIX}config:"):
+                        if custom == OPEN_CONFIG and observed.thread_id is None and data.get("component_type") == 2:
+                            try:
+                                settings = await asyncio.wait_for(asyncio.to_thread(self.model_settings.read), timeout=1.5)
+                                reply = self.config_controls.open(interaction, settings)
+                            except (Exception, SystemExit):
+                                reply = notice("The profile configuration could not be read.")
+                    else:
+                        # Keep disk/SQLite reads off the gateway loop and leave time for the 3s ACK.
+                        reply = await asyncio.wait_for(asyncio.to_thread(router.route, raw, observed), timeout=1.5)
         except (SetupError, OSError, TimeoutError):
             reply = notice("The panel is temporarily unavailable.")
         if reply is not None and reply["type"] == 4:

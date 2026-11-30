@@ -6,7 +6,7 @@ from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 from .modes import Mode, Phase, ThreadState
 
@@ -40,6 +40,7 @@ class Select(TypedDict):
     min_values: Literal[1]
     max_values: Literal[1]
     options: list[Option]
+    placeholder: NotRequired[str]
 
 
 class Row(TypedDict):
@@ -182,7 +183,7 @@ def objective_modal(revision: int, nonce: str) -> ModalCallback:
 
 
 def config_panel() -> Message:
-    return message("## Hermes configuration\nInspect model setup for this profile. Editing is local only.",
+    return message("## Hermes configuration\nOpen private model and fallback controls for this profile.",
                    {"type": 1, "components": [button("Configuration", Action.CONFIG)]})
 
 

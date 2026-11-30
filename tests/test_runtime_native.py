@@ -174,7 +174,7 @@ class TaskREST:
 
 
 @unittest.skipUnless(os.environ.get("DHM_TEST_NATIVE") == "1", "requires local Hermes and discord.py")
-class NativeRuntimeTests(unittest.IsolatedAsyncioTestCase):
+class RuntimeFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = TemporaryDirectory(dir=os.environ.get("TMPDIR"))
         self.addCleanup(self.temp.cleanup)
@@ -278,28 +278,40 @@ class NativeRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.005)
         await asyncio.wait_for(completed(), timeout=1)
 
-    async def click(self, client, action, msg, *, has_role=True, **overrides):
+    async def click(self, client, action, msg, *, has_role=True, user_id=100, full=False, **overrides):
         member = Mock(spec=discord.Member)
-        member.id, member.guild, member.bot, member.pending = 100, self.guild, False, False
+        member.id, member.guild, member.bot, member.pending = user_id, self.guild, False, False
         member.is_timed_out.return_value = False
         member.roles = [self.role] if has_role else [NS(id=GUILD, permissions=discord.Permissions.all())]
-        response = NS(is_done=lambda: False, send_message=AsyncMock())
+        response = NS(is_done=lambda: False, send_message=AsyncMock(), defer=AsyncMock())
+        edit_original_response = AsyncMock()
         event = dict(id=800, application_id=APP, guild_id=GUILD, channel=msg.channel,
                      channel_id=msg.channel.id, user=member, message=msg,
                      permissions=discord.Permissions(view_channel=True), response=response,
+                     edit_original_response=edit_original_response,
                      type=discord.InteractionType.component,
                      data={"custom_id": action, "component_type": 2})
         event.update(overrides)
         await client.emit("on_interaction", NS(**event))
-        if response.send_message.call_args is None:
-            return None
-        response.send_message.assert_awaited_once()
-        reply = response.send_message.call_args.kwargs
-        self.assertTrue(reply["ephemeral"])
-        self.assertEqual(serialized(reply)["flags"], 1 << 15)
-        self.assertEqual(serialized(reply)["allowed_mentions"], {"parse": []})
-        return rendered(reply)
+        if response.defer.await_count:
+            response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+            response.send_message.assert_not_awaited()
+            edit_original_response.assert_awaited_once()
+            reply = edit_original_response.call_args.kwargs
+        else:
+            edit_original_response.assert_not_awaited()
+            if response.send_message.call_args is None:
+                return None
+            response.send_message.assert_awaited_once()
+            reply = response.send_message.call_args.kwargs
+            self.assertTrue(reply["ephemeral"])
+        payload = serialized(reply)
+        self.assertEqual(payload["flags"], 1 << 15)
+        self.assertEqual(payload["allowed_mentions"], {"parse": []})
+        return payload if full else rendered(reply)
 
+
+class NativeRuntimeTests(RuntimeFixture):
     async def test_real_registration_connect_publish_and_restart(self):
         client = await self.connect()
         # Connect happens after first READY; mounting must not need a second READY.
