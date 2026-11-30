@@ -38,7 +38,7 @@ class Views(Protocol):
         """Use the configured profile's native model/fallback settings only."""
         ...
 
-    def kanban(self, scope: Scope, actor: Actor) -> tuple[KanbanStatus, ...] | None:
+    def kanban(self, scope: Scope, actor: Actor) -> tuple[KanbanStatus, ...] | Mapping[KanbanStatus, int] | None:
         """Return status projections for the mapped board; never the global/default board."""
         ...
 
@@ -136,7 +136,7 @@ class PanelRouter:
     each thread before calling route. Never use client values to build a binding.
     """
 
-    def __init__(self, store: ThreadStore, bindings: Bindings, *, guild_id: str, role_id: str,
+    def __init__(self, store: ThreadStore | None, bindings: Bindings, *, guild_id: str, role_id: str,
                  views: Views | None = None, objective_available: bool = False):
         if not snowflake(guild_id) or not snowflake(role_id) or guild_id == role_id:
             raise ValueError("Configure a guild and its exact non-@everyone role ID")
@@ -160,8 +160,12 @@ class PanelRouter:
         binding = self.bindings.get(click.message_id)
         surface = _SHARED.get(click.action, Surface.THREAD)
         if (binding is None or binding.scope != observed or binding.surface != surface
-                or (surface == Surface.THREAD) != (observed.thread_id is not None)):
+                or (surface == Surface.THREAD and (observed.thread_id is None or self.store is None))
+                or (surface == Surface.CONFIG and observed.thread_id is not None)):
             return notice(_NO_ACCESS)
+        if self.store is None:
+            # Landing views are idempotent reads; no thread state or receipts are required.
+            return self._read_view(click, observed)
         try:
             return self._handle(click, observed)
         except sqlite3.OperationalError as exc:
@@ -171,7 +175,9 @@ class PanelRouter:
 
     def _handle(self, click: Click, observed: Scope) -> Response:
         # No backend work under the SQLite write lock for read-only views.
-        with self.store.transaction(timeout=0.25) as tx:
+        store = self.store
+        assert store is not None
+        with store.transaction(timeout=0.25) as tx:
             if not tx.claim(click.id):
                 return notice("This interaction was already processed.")
             if click.action not in (Action.CONFIG, Action.KANBAN, Action.DETAILS):

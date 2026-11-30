@@ -1,6 +1,6 @@
 # DiscordHermesManager
 
-Plugin auto-hébergé pour faire de Discord l’interface principale de Hermes. **En développement : le bootstrap et les modules d’interface sont publiés ; ils ne constituent pas encore une version utilisable du produit complet.** Voir [le guide du bootstrap](docs/bootstrap.md) pour sa portée et ses limites. N’activez pas le pont dans un profil de production sur la seule base de ces tests.
+Plugin auto-hébergé pour faire de Discord l’interface principale de Hermes. **En développement : le bootstrap et les panneaux natifs Configuration et Kanban en lecture seule ne constituent pas encore le produit complet.** Voir [le guide du bootstrap](docs/bootstrap.md) et [le guide des panneaux](docs/runtime-panels.md). N’activez pas le pont dans un profil de production sur la seule base de ces tests.
 
 ## Périmètre de la v1.0
 

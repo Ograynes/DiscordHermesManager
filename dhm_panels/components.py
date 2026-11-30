@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Literal, TypedDict
@@ -180,12 +182,12 @@ def objective_modal(revision: int, nonce: str) -> ModalCallback:
 
 
 def config_panel() -> Message:
-    return message("## Hermes configuration\nInspect available settings for this profile.",
+    return message("## Hermes configuration\nInspect model setup for this profile. Editing is local only.",
                    {"type": 1, "components": [button("Configuration", Action.CONFIG)]})
 
 
 def kanban_panel() -> Message:
-    return message("## Kanban\nInspect a snapshot of the scoped board.",
+    return message("## Kanban\nInspect status counts for the linked board. Manage tasks in Hermes.",
                    {"type": 1, "components": [button("Board status", Action.KANBAN)]})
 
 
@@ -199,12 +201,14 @@ class ConfigSummary:
 class KanbanStatus(str, Enum):
     TRIAGE = "triage"
     TODO = "todo"
+    SCHEDULED = "scheduled"
     READY = "ready"
     RUNNING = "running"
     BLOCKED = "blocked"
     REVIEW = "review"
     DONE = "done"
     ARCHIVED = "archived"
+    OTHER = "other statuses"
 
 
 class EventKind(str, Enum):
@@ -238,11 +242,12 @@ def config_view(summary: ConfigSummary) -> str:
             f"\nConfigured fallback entries: {summary.fallback_count}")
 
 
-def kanban_view(statuses: tuple[KanbanStatus, ...]) -> str:
-    if not statuses:
+def kanban_view(statuses: tuple[KanbanStatus, ...] | Mapping[KanbanStatus, int]) -> str:
+    counts = statuses if isinstance(statuses, Mapping) else Counter(statuses)
+    if not any(counts.values()):
         return "## Kanban\nNo tasks in the scoped board snapshot."
-    return "## Kanban\n" + "\n".join(f"- {status.value}: {statuses.count(status)}"
-                                      for status in KanbanStatus if status in statuses)
+    return "## Kanban\n" + "\n".join(f"- {status.value}: {counts[status]}"
+                                      for status in KanbanStatus if counts.get(status))
 
 
 def details_view(events: tuple[PublicEvent, ...]) -> str:
