@@ -107,8 +107,14 @@ class DiscordEvents:
             raise SyncRefused('Discord attachment inventory exceeds local limits')
         if not content and not raw_files:
             return None
-        files = tuple(Attachment(snowflake(f.get('id')), f.get('filename'),
-                                 self.fetch_file(f, binding.scope.thread_id)) for f in raw_files)
+        staged = []
+        for f in raw_files:
+            filename = f.get('filename')
+            if not isinstance(filename, str):
+                raise SyncRefused('Discord attachment filename is invalid')
+            staged.append(Attachment(snowflake(f.get('id')), filename,
+                                     self.fetch_file(f, binding.scope.thread_id)))
+        files = tuple(staged)
         ref = message.get('message_reference')
         reply = (snowflake(ref.get('message_id')) if message.get('type') == 19 and isinstance(ref, dict)
                  and ref.get('channel_id') == binding.scope.thread_id
