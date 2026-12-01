@@ -24,6 +24,10 @@ Le propriétaire peut lancer `/purger-demandes`, laisser `id-membre` vide pour v
 
 Avant de revenir à une version du bot qui ne connaît que `/deploy`, retire uniquement la commande de guilde `purge-reviews` de cette application Discord dédiée, puis vérifie que `/deploy` reste enregistré. L’ancienne version refuse de démarrer tant qu’elle voit une commande de guilde inconnue. Ne supprime ni les ressources provisionnées ni le répertoire d’état.
 
+## Exécution expérimentale
+
+L’exécution depuis une carte d’approbation nécessite `--exec-profile`, `--exec-workspace` et `--review-channel-id`. Sans cette configuration, le serveur refuse cette décision. Utilise un compte de service non-root, un profil privé et un espace de travail dédié. Le processus Hermes utilise les droits du compte de service et les fournisseurs et secours configurés, y compris les routes facturées. Un sous-processus n’est pas à lui seul un bac à sable système. Une annulation bloque la publication si elle est détectée à temps ; elle ne défait pas les actions déjà réalisées.
+
 ## English
 
 This development build exposes `/deploy` without starting the Hermes Discord adapter. Use a Community test server, a dedicated Discord application, and a separate local state directory. Follow the [bootstrap prerequisites](bootstrap.md) and allow application commands when installing the app. Do not run two clients with the same bot.
@@ -43,6 +47,8 @@ The card links to the original message without copying the text. Decisions are s
 **Experimental standalone panels:** add `--panels-profile "$HERMES_HOME"` to the bot using the pinned runtime. After the first `/deploy`, run `/deploy` again and select the `Hermes Manager …` role created by bootstrap as OP. Assign that role only to trusted operators. Restart the bot to mount Configuration, Projects, Plugins & Skills, and Kanban. Panels do not mount if the OP role differs from the installed private role. Enable Kanban, write actions, and skill changes separately with the local policy files in the [panel guide](runtime-panels.md). Use the bot’s `--state-dir` for those authorization files, not another client’s plugin directory. Existing panels are English-only except for the access denial; the standalone bot does not wire forum objective controls or tool execution.
 
 Also enable **Server Members Intent** to permit REST membership reads. The bot compares the source and review channel audiences between publishing the card and approving it. Observed drift invalidates the card. This milestone only reviews text/announcement channels and public threads whose audience can be verified in a server with fewer than 1,000 members. Private threads and incomplete rosters fail closed. These checks are separate reads, not an atomic Discord transaction. Only the audience fingerprint is stored.
+
+**Experimental execution:** executing from an approval card requires `--exec-profile`, `--exec-workspace`, and `--review-channel-id`. Without this configuration the server refuses execution. Use a dedicated non-root service account, private profile, and dedicated workspace. The Hermes process uses the account’s permissions and the configured providers and fallbacks, including paid routes. A subprocess alone is not an OS sandbox. Cancellation blocks publication when detected in time but does not undo actions already taken.
 
 The owner can run `/purge-reviews` and omit `member-id` for a server-wide purge, or enter the exact Discord user ID, even if the person left the server. Confirm in the private dialog within two minutes. Purging revokes pending requests and unpublished replies; existing cards remain visible but inactive. To stop review immediately, open `/deploy` and choose **Stop ordinary-message review**. This does not reprovision channels. Re-enabling review does not make old cards valid again. To close the Gateway subscription to message content as well, restart the bot without `--review-channel-id`.
 

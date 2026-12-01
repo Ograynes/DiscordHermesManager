@@ -164,7 +164,8 @@ class PromptApprovals:
         with self._transaction() as db:
             rows = db.execute("""UPDATE prompt_approvals SET state = 'purged', digest = NULL
                 WHERE guild = ? AND (? IS NULL OR author = ?)
-                AND (state IN ('pending','reply_only','execution') OR (state = 'claimed_reply' AND digest IS NOT NULL))
+                AND (state IN ('pending','reply_only','execution')
+                     OR ((state = 'claimed_reply' OR state = 'claimed_execution') AND digest IS NOT NULL))
                 RETURNING guild, review_channel, review_message""",
                 (guild_id, author_id, author_id)).fetchall()
         return tuple(ReviewMessage(*row) for row in rows if row[2] is not None)
@@ -175,7 +176,8 @@ class PromptApprovals:
         with self._transaction() as db:
             db.executemany("""UPDATE prompt_approvals SET state = 'purged', digest = NULL
                 WHERE guild = ? AND channel = ? AND message = ?
-                AND (state IN ('pending','reply_only','execution') OR (state = 'claimed_reply' AND digest IS NOT NULL))""",
+                AND (state IN ('pending','reply_only','execution')
+                     OR ((state = 'claimed_reply' OR state = 'claimed_execution') AND digest IS NOT NULL))""",
                 ((guild_id, channel_id, snowflake(message_id)) for message_id in message_ids))
 
     def claim(self, source: SourceMessage, fetched_text: str, *, now: int, audience: str,
@@ -202,8 +204,21 @@ class PromptApprovals:
                 AND author = ? AND digest = ? AND expires > ? AND revision = ? AND audience = ?
                 AND state = 'claimed_reply'""", (*source.key, _digest(text), now, revision, audience)).fetchone() is not None
 
+    def active_execution(self, source: SourceMessage, text: str, *, now: int, revision: str, audience: str) -> bool:
+        """An in-flight execution keeps its grant only while nothing drifted."""
+        with self._transaction() as db:
+            return db.execute("""SELECT 1 FROM prompt_approvals WHERE guild = ? AND channel = ? AND message = ?
+                AND author = ? AND digest = ? AND expires > ? AND revision = ? AND audience = ?
+                AND state = 'claimed_execution'""", (*source.key, _digest(text), now, revision, audience)).fetchone() is not None
+
     def finish_reply(self, source: SourceMessage) -> None:
         # A terminal tombstone is enough for replay prevention. Do not retain the text hash.
         with self._transaction() as db:
             db.execute("""UPDATE prompt_approvals SET digest = NULL WHERE guild = ? AND channel = ? AND message = ?
                 AND author = ? AND state = 'claimed_reply'""", source.key)
+
+    def finish_execution(self, source: SourceMessage) -> None:
+        # Same tombstone for the tool-enabled lane: no text hash is retained after close.
+        with self._transaction() as db:
+            db.execute("""UPDATE prompt_approvals SET digest = NULL WHERE guild = ? AND channel = ? AND message = ?
+                AND author = ? AND state = 'claimed_execution'""", source.key)

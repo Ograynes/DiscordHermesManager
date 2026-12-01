@@ -103,7 +103,7 @@ class ReviewGatewayTests(unittest.IsolatedAsyncioTestCase):
         await self.gateway.on_message(self.msg)
         original = self.msg.content
         self.msg.content = "changed content"
-        click = self.click(Decision.APPROVE_EXECUTION)
+        click = self.click(Decision.APPROVE_REPLY)
         await self.gateway.on_interaction(click)
         self.assertIn("refusé", click.edit_original_response.call_args.kwargs["content"])
         self.fetch.assert_awaited_once_with(self.msg.id)
@@ -151,7 +151,7 @@ class ReviewGatewayTests(unittest.IsolatedAsyncioTestCase):
     async def test_fresh_missing_role_prevents_decision_even_if_cache_still_has_role(self):
         await self.gateway.on_message(self.msg)
         self.fresh_guild.get_role = lambda _: None
-        click = self.click(Decision.APPROVE_EXECUTION)
+        click = self.click(Decision.APPROVE_REPLY)
         await self.gateway.on_interaction(click)
         self.assertIn("refusé", click.edit_original_response.call_args.kwargs["content"])
 
@@ -179,7 +179,7 @@ class ReviewGatewayTests(unittest.IsolatedAsyncioTestCase):
         confirmed = self.click(Decision.REJECT)
         await view.children[0].callback(confirmed)
         self.assertIn("révoquées", confirmed.edit_original_response.call_args.kwargs["content"])
-        replay = self.click(Decision.APPROVE_EXECUTION)
+        replay = self.click(Decision.APPROVE_REPLY)
         await self.gateway.on_interaction(replay)
         self.fetch.assert_not_awaited()
         other_card = ReviewMessage("10", "23", "61")
@@ -205,7 +205,7 @@ class ReviewGatewayTests(unittest.IsolatedAsyncioTestCase):
         await self.gateway.on_message(self.msg)
         self.review_channel.send.assert_awaited_once()
         self.acl.append(extra)
-        click = self.click(Decision.APPROVE_EXECUTION)
+        click = self.click(Decision.APPROVE_REPLY)
         await self.gateway.on_interaction(click)
         self.assertIn("refusé", click.edit_original_response.call_args.kwargs["content"])
         self.acl.pop()
@@ -238,7 +238,7 @@ class ReviewGatewayTests(unittest.IsolatedAsyncioTestCase):
     async def test_fresh_source_visibility_change_is_not_accepted(self):
         await self.gateway.on_message(self.msg)
         self.raw_members.append({"user": {"id": "90"}, "roles": []})
-        click = self.click(Decision.APPROVE_EXECUTION)
+        click = self.click(Decision.APPROVE_REPLY)
         await self.gateway.on_interaction(click)
         self.assertIn("refusé", click.edit_original_response.call_args.kwargs["content"])
 
@@ -346,3 +346,144 @@ class ReviewGatewayTests(unittest.IsolatedAsyncioTestCase):
                          "message_id": "50", "fail_if_not_exists": True})
         self.assertEqual(self.writes[0]["allowed_mentions"], {"parse": [], "replied_user": False})
         self.api.request.assert_any_call("GET", "/channels/24/messages/70")
+    def enable_exec(self, engine):
+        assert self.gateway.review is not None
+        self.gateway.review.exec_engine = engine
+        self.gateway.review.prefix = NATIVE_PREFIX
+        self.writes = []
+        self.receipt = None
+        original_read = self.api.request.side_effect
+
+        def rest(method, path, payload=None):
+            if path == "/channels/24/messages" and method == "POST":
+                assert payload is not None
+                self.writes.append(payload)
+                self.receipt = {"id": "70", "type": 19, "author": {"id": "12"}, "channel_id": "24",
+                                "content": payload["content"], "message_reference": payload["message_reference"]}
+                return {"id": "70"}
+            if path == "/channels/24/messages/70" and method == "GET":
+                return self.receipt
+            return original_read(method, path)
+        self.api.request.side_effect = rest
+
+    def exec_click(self, choice=Decision.APPROVE_EXECUTION, *, user=11):
+        click = self.click(choice, user=user)
+        click.data["custom_id"] = NATIVE_PREFIX + choice.value
+        return click
+
+    async def test_execution_button_disabled_and_refused_until_engine_installed(self):
+        await self.gateway.on_message(self.msg)
+        post = self.review_channel.send.call_args
+        buttons = {button.custom_id: button for button in post.kwargs["view"].children}
+        self.assertTrue(buttons[PREFIX + Decision.APPROVE_EXECUTION.value].disabled)
+        self.assertFalse(buttons[PREFIX + Decision.APPROVE_REPLY.value].disabled)
+        # Server-side refusal even if the disabled button is forged: the card stays pending.
+        click = self.click(Decision.APPROVE_EXECUTION)
+        await self.gateway.on_interaction(click)
+        self.assertIn("refusé", click.edit_original_response.call_args.kwargs["content"])
+        card = ReviewMessage("10", "23", "60")
+        self.assertIsNotNone(self.queue.source_for(card, now=int(time.time()), revision="first"))
+        self.assertIsNone(self.queue.claim(SourceMessage("10", "24", "50", "16"), self.msg.content,
+                                            now=int(time.time()), revision="first", audience="a" * 64))
+
+    async def test_execution_lane_runs_once_and_publishes_in_reference(self):
+        calls = []
+
+        async def engine(content, *, before_attempt):
+            calls.append(content)
+            await before_attempt()
+            return "Texte d'exécution"
+
+        self.enable_exec(engine)
+        await self.gateway.on_message(self.msg)
+        post = self.review_channel.send.call_args
+        buttons = {button.custom_id: button for button in post.kwargs["view"].children}
+        self.assertFalse(buttons[NATIVE_PREFIX + Decision.APPROVE_EXECUTION.value].disabled)
+        click = self.exec_click()
+        await self.gateway.on_interaction(click)
+        self.assertIn("confirmée", click.edit_original_response.call_args.kwargs["content"])
+        self.assertEqual(calls, [self.msg.content])
+        self.assertEqual(len(self.writes), 1)
+        self.assertEqual(self.writes[0]["message_reference"], {"type": 0, "guild_id": "10", "channel_id": "24",
+                                                              "message_id": "50", "fail_if_not_exists": True})
+        self.assertEqual(self.writes[0]["content"], "Texte d'exécution")
+        self.assertEqual(self.writes[0]["allowed_mentions"], {"parse": [], "replied_user": False})
+        source = SourceMessage("10", "24", "50", "16")
+        audience = await self.gateway.review.audience(source, self.settings)
+        # Consumed exactly once: no claim, no replay, tombstone without text hash.
+        self.assertIsNone(self.queue.claim(source, self.msg.content, now=int(time.time()), revision="first",
+                                           audience=audience))
+        replay = self.exec_click()
+        await self.gateway.on_interaction(replay)
+        self.assertIn("refusé", replay.edit_original_response.call_args.kwargs["content"])
+        self.assertEqual(calls, [self.msg.content])
+        self.assertEqual(len(self.writes), 1)
+        journal = (self.directory / "execution-journal.jsonl").read_text(encoding="utf-8").splitlines()
+        events = [json.loads(line) for line in journal]
+        self.assertEqual([e["event"] for e in events if e["lane"] == "execution"],
+                         ["claimed", "launched", "result", "published"])
+        self.assertNotIn(self.msg.content, "\n".join(journal))
+
+    async def test_inflight_purge_stops_execution_and_publishes_nothing(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        cancelled = []
+
+        async def engine(content, *, before_attempt):
+            await before_attempt()
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+            return "Late execution"
+
+        self.enable_exec(engine)
+        await self.gateway.on_message(self.msg)
+        click = self.exec_click()
+        turn = asyncio.create_task(self.gateway.on_interaction(click))
+        self.addAsyncCleanup(self._stop_task, turn)
+        await asyncio.wait_for(entered.wait(), 2)
+        view = await self.purge_preview("16")
+        await view.children[0].callback(self.click(Decision.REJECT))
+        release.set()
+        await turn
+        self.assertIn("non confirmée", click.edit_original_response.call_args.kwargs["content"])
+        self.assertEqual(self.writes, [])
+        self.assertTrue(cancelled)
+        await self.gateway.on_interaction(self.exec_click())
+        self.assertEqual(self.writes, [])
+        journal = (self.directory / "execution-journal.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"aborted"', journal)
+        self.assertNotIn("published", journal)
+
+    async def test_execution_refuses_invalid_answer_and_source_drift(self):
+        async def empty(content, *, before_attempt):
+            await before_attempt()
+            return "   "
+
+        self.enable_exec(empty)
+        await self.gateway.on_message(self.msg)
+        click = self.exec_click()
+        await self.gateway.on_interaction(click)
+        self.assertIn("non confirmée", click.edit_original_response.call_args.kwargs["content"])
+        self.assertEqual(self.writes, [])
+
+        other = NS(id=52, guild=self.guild, author=self.msg.author, channel=self.msg.channel,
+                   webhook_id=None, edited_at=None, content="second synthetic message")
+        self.fetch.side_effect = lambda mid: other if mid == other.id else self.msg
+        self.card = NS(id=61, author=NS(id=12), channel=NS(id=23))
+        self.review_channel.send = AsyncMock(return_value=self.card)
+        self.review_channel.fetch_message = AsyncMock(return_value=self.card)
+
+        async def drifting(content, *, before_attempt):
+            await before_attempt()
+            other.content = "changed mid-run"
+            return "answer"
+
+        self.enable_exec(drifting)
+        await self.gateway.on_message(other)
+        click = self.exec_click()
+        await self.gateway.on_interaction(click)
+        self.assertIn("non confirmée", click.edit_original_response.call_args.kwargs["content"])
+        self.assertEqual(self.writes, [])
