@@ -202,15 +202,36 @@ class Gateway(discord.Client):
         self.tree.add_command(app_commands.Command(name="deploy", description=app_commands.locale_str(
             "Configure DiscordHermesManager"), callback=deploy), guild=self.target)
 
+        @app_commands.rename(member_id=app_commands.locale_str("member-id"))
+        @app_commands.describe(member_id=app_commands.locale_str("Discord user ID, or omit to revoke requests for the entire server"))
+        async def purge_reviews(interaction: discord.Interaction, member_id: str | None = None):
+            if self.review is None:
+                message = ("La file d’approbation n’est pas active." if interaction.locale == discord.Locale.french
+                           else "The review queue is not active.")
+                await interaction.response.send_message(message, ephemeral=True)
+                return
+            await self.review.open_purge(interaction, member_id)
+
+        self.tree.add_command(app_commands.Command(name=app_commands.locale_str("purge-reviews"),
+            description=app_commands.locale_str("Revoke outstanding review requests"), callback=purge_reviews),
+            guild=self.target)
+
     async def setup_hook(self):
         await self.tree.set_translator(DeployTranslations())
         # Do not bulk overwrite unrelated commands if the application is reused.
         existing = await self.tree.fetch_commands(guild=self.target)
-        if any(command.name != "deploy" or command.type != discord.AppCommandType.chat_input for command in existing):
+        expected = {command.name for command in self.tree.get_commands(guild=self.target)}
+        if any(command.name not in expected or command.type != discord.AppCommandType.chat_input for command in existing):
             raise SetupError("Use a dedicated bot application; unrelated guild commands exist.")
         await self.tree.sync(guild=self.target)
         commands = await self.tree.fetch_commands(guild=self.target)
-        if len(commands) != 1 or commands[0].name != "deploy":
+        verified = {command.name: command for command in commands}
+        if (len(commands) != len(expected) or verified.keys() != expected
+                or any(command.type != discord.AppCommandType.chat_input for command in commands)
+                or verified["deploy"].options
+                or [(option.name, option.type, getattr(option, "required", None))
+                    for option in verified["purge-reviews"].options]
+                != [("member-id", discord.AppCommandOptionType.string, False)]):
             raise SetupError("Discord command readback failed")
 
     async def deploy(self, interaction: discord.Interaction):
@@ -239,8 +260,14 @@ class Gateway(discord.Client):
 
 class DeployTranslations(app_commands.Translator):
     async def translate(self, string, locale, context):
-        if locale == discord.Locale.french and string.message == "Configure DiscordHermesManager":
-            return "Configurer DiscordHermesManager"
+        if locale == discord.Locale.french:
+            return {
+                "Configure DiscordHermesManager": "Configurer DiscordHermesManager",
+                "purge-reviews": "purger-demandes",
+                "Revoke outstanding review requests": "Révoquer les demandes en attente",
+                "member-id": "id-membre",
+                "Discord user ID, or omit to revoke requests for the entire server": "Identifiant Discord ; laisser vide pour révoquer les demandes du serveur",
+            }.get(string.message)
         return None
 
 

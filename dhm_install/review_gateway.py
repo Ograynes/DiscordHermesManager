@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import time
 
 import discord
@@ -29,6 +30,36 @@ class ReviewGateway:
         self.queue = PromptApprovals(deployment.directory / "prompt-approvals.sqlite")
         self._lock = deployment.policy_lock
 
+    async def current_owner(self, interaction):
+        guild_id = int(self.deployment.guild_id)
+        if interaction.guild_id != guild_id:
+            raise SetupError("Wrong server")
+        guild = await self.client.fetch_guild(guild_id)
+        if guild.id != guild_id or interaction.user.id != guild.owner_id:
+            raise SetupError("Only the current server owner can manage the review queue")
+        return guild
+
+    async def open_purge(self, interaction, member_id: str | None):
+        fr = interaction.locale == discord.Locale.french
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            await self.current_owner(interaction)
+            if member_id is not None:
+                snowflake(member_id)
+        except (discord.HTTPException, SetupError):
+            await interaction.edit_original_response(content=purge_text(fr, "denied"))
+            return
+        view = PurgeView(self, interaction.user.id, member_id, fr)
+        summary = purge_text(fr, "server" if member_id is None else "member").format(member=member_id)
+        await interaction.edit_original_response(content=f"{summary}\n{purge_text(fr, 'expires')}",
+                                                 view=view, allowed_mentions=NO_MENTIONS)
+
+    async def purge(self, interaction, member_id: str | None):
+        async with self._lock:
+            guild = await self.current_owner(interaction)
+            await asyncio.to_thread(self.queue.purge, self.deployment.guild_id, actor_id=str(interaction.user.id),
+                                    current_owner_id=str(guild.owner_id), author_id=member_id)
+
     async def verified_review(self):
         user = self.client.user
         if user is None:
@@ -48,12 +79,13 @@ class ReviewGateway:
             return None
         return self.client.get_partial_messageable(int(self.review_id), guild_id=int(self.deployment.guild_id))
 
-    def eligible(self, message, policy, *, member=None):
-        guild = message.guild
+    def eligible(self, message, policy, *, member=None, guild=None, parent=None):
+        guild = guild if guild is not None else message.guild
         user = self.client.user
         author = member if member is not None else message.author
         if (guild is None or str(guild.id) != self.deployment.guild_id or user is None
-                or message.author.bot or message.webhook_id is not None or not message.content.strip()
+                or message.author.bot or message.webhook_id is not None or message.edited_at is not None
+                or not message.content.strip()
                 or not isinstance(author, discord.Member) or author.id != message.author.id):
             return False
         scope = policy.get("scope") if policy else None
@@ -65,7 +97,8 @@ class ReviewGateway:
         if op is None or op.managed or op.is_default() or op in author.roles or author.id == guild.owner_id:
             return False
         channel = message.channel
-        parent = channel.parent if isinstance(channel, discord.Thread) else channel
+        if parent is None:
+            parent = channel.parent if isinstance(channel, discord.Thread) else channel
         # Unknown ancestry is not an invitation to accept the message.
         if not isinstance(parent, (discord.TextChannel, discord.ForumChannel)):
             return False
@@ -108,7 +141,7 @@ class ReviewGateway:
                                                 str(observed.id)), now=int(time.time()))
                 finally:
                     view.stop()
-        except (discord.HTTPException, SetupError, ValueError, TypeError):
+        except (discord.HTTPException, SetupError, OSError, sqlite3.Error, ValueError, TypeError):
             # Unconfirmed publications are not retried. Never log prompt text.
             return
 
@@ -148,7 +181,10 @@ class ReviewGateway:
                                              str(fetched.id), str(fetched.author.id)) != original:
                                 raise SetupError("Source identity changed")
                             member = await guild.fetch_member(int(original.author_id))
-                            if not self.eligible(fetched, policy, member=member):
+                            parent = channel
+                            if isinstance(channel, discord.Thread):
+                                parent = await self.client.fetch_channel(channel.parent_id)
+                            if not self.eligible(fetched, policy, member=member, guild=guild, parent=parent):
                                 raise SetupError("Source no longer matches policy")
                             fetched_text = fetched.content
                         source = await asyncio.to_thread(self.queue.decide, review, choice,
@@ -160,6 +196,58 @@ class ReviewGateway:
                             else:
                                 outcome = ("Accord enregistré. Aucun envoi à Hermes : moteur non connecté." if fr else
                                            "Approval saved. Nothing was sent: the Hermes engine is not connected.")
-        except (discord.HTTPException, SetupError, ValueError, TypeError):
+        except (discord.HTTPException, SetupError, OSError, sqlite3.Error, ValueError, TypeError):
             pass
         await interaction.edit_original_response(content=outcome, allowed_mentions=NO_MENTIONS)
+
+
+def purge_text(fr, key):
+    return {
+        "server": ("Revoke all outstanding requests in this server?", "Révoquer toutes les demandes en attente de ce serveur ?"),
+        "member": ("Revoke all outstanding requests from <@{member}>?", "Révoquer toutes les demandes en attente de <@{member}> ?"),
+        "confirm": ("Revoke requests", "Révoquer les demandes"),
+        "cancel": ("Cancel", "Annuler"),
+        "cancelled": ("Purge cancelled.", "Purge annulée."),
+        "expires": ("Confirm within two minutes. If the bot restarts, reopen the command.",
+                    "Confirme dans les deux minutes. Si le bot redémarre, relance la commande."),
+        "denied": ("Purge unavailable or access denied.", "Purge indisponible ou accès refusé."),
+        "done": ("Outstanding requests revoked. Existing cards can no longer be approved.",
+                 "Demandes en attente révoquées. Les cartes existantes ne peuvent plus être approuvées."),
+    }[key][fr]
+
+
+class PurgeView(discord.ui.View):
+    def __init__(self, gateway, actor_id, member_id, fr):
+        super().__init__(timeout=120)
+        self.gateway, self.actor_id, self.member_id, self.fr = gateway, actor_id, member_id, fr
+        self.finished = False
+        confirm = discord.ui.Button(label=purge_text(fr, "confirm"), style=discord.ButtonStyle.danger)
+        cancel = discord.ui.Button(label=purge_text(fr, "cancel"))
+        confirm.callback = self.confirm
+        cancel.callback = self.cancel
+        self.add_item(confirm).add_item(cancel)
+
+    async def take(self, interaction):
+        if (self.finished or interaction.user.id != self.actor_id
+                or interaction.guild_id != int(self.gateway.deployment.guild_id)):
+            await interaction.response.send_message(purge_text(self.fr, "denied"), ephemeral=True)
+            return False
+        self.finished = True
+        self.stop()
+        return True
+
+    async def confirm(self, interaction):
+        if not await self.take(interaction):
+            return
+        await interaction.response.defer()
+        try:
+            await self.gateway.purge(interaction, self.member_id)
+        except (discord.HTTPException, SetupError, OSError, sqlite3.Error):
+            outcome = "denied"
+        else:
+            outcome = "done"
+        await interaction.edit_original_response(content=purge_text(self.fr, outcome), view=None)
+
+    async def cancel(self, interaction):
+        if await self.take(interaction):
+            await interaction.response.edit_message(content=purge_text(self.fr, "cancelled"), view=None)

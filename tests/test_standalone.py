@@ -94,8 +94,10 @@ class StandaloneDeploymentTests(unittest.IsolatedAsyncioTestCase):
                 sync.assert_not_awaited()
 
     async def test_registration_writes_guild_command_and_reads_it_back(self):
-        remote = SimpleNamespace(name="deploy", type=discord.AppCommandType.chat_input)
-        with patch.object(self.gateway.tree, "fetch_commands", new=AsyncMock(side_effect=[[], [remote]])) as fetch:
+        option = SimpleNamespace(name="member-id", type=discord.AppCommandOptionType.string, required=False)
+        remote = [SimpleNamespace(name="deploy", type=discord.AppCommandType.chat_input, options=[]),
+                  SimpleNamespace(name="purge-reviews", type=discord.AppCommandType.chat_input, options=[option])]
+        with patch.object(self.gateway.tree, "fetch_commands", new=AsyncMock(side_effect=[[], remote])) as fetch:
             with patch.object(self.gateway.tree, "sync", new=AsyncMock()) as sync:
                 await self.gateway.setup_hook()
                 sync.assert_awaited_once_with(guild=self.gateway.target)
@@ -107,3 +109,13 @@ class StandaloneDeploymentTests(unittest.IsolatedAsyncioTestCase):
         payload = await command.get_translated_payload(self.gateway.tree, translator)
         self.assertEqual(payload["description"], "Configure DiscordHermesManager")
         self.assertEqual(payload["description_localizations"]["fr"], "Configurer DiscordHermesManager")
+        purge = self.gateway.tree.get_command("purge-reviews", guild=self.gateway.target)
+        assert isinstance(purge, discord.app_commands.Command)
+        payload = await purge.get_translated_payload(self.gateway.tree, translator)
+        self.assertEqual(payload["name_localizations"]["fr"], "purger-demandes")
+        self.assertEqual(payload["options"][0]["name_localizations"]["fr"], "id-membre")
+        option.required = True
+        with patch.object(self.gateway.tree, "fetch_commands", new=AsyncMock(side_effect=[[], remote])):
+            with patch.object(self.gateway.tree, "sync", new=AsyncMock()):
+                with self.assertRaises(SetupError):
+                    await self.gateway.setup_hook()

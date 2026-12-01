@@ -14,7 +14,7 @@ if TYPE_CHECKING or HAS_DISCORD:
     from dhm_install.standalone import Gateway
     from dhm_install.review_gateway import PREFIX
 
-from dhm_install.prompt_approvals import Decision, Grant, SourceMessage
+from dhm_install.prompt_approvals import Decision, Grant, ReviewMessage, SourceMessage
 
 
 @unittest.skipUnless(HAS_DISCORD, "requires the standalone Discord SDK")
@@ -45,11 +45,13 @@ class ReviewGatewayTests(unittest.IsolatedAsyncioTestCase):
         author = Mock(spec=discord.Member, bot=False, roles=[], id=16)
         channel = Mock(spec=discord.TextChannel, id=24, category_id=20)
         self.msg: Any = NS(id=50, guild=self.guild, author=author, channel=channel,
-                           webhook_id=None, content="must not appear on the card")
+                           webhook_id=None, edited_at=None, content="must not appear on the card")
         self.fetch = AsyncMock(side_effect=lambda _: self.msg)
-        self.enterContext(patch.object(self.gateway, "fetch_channel", new=AsyncMock(return_value=NS(fetch_message=self.fetch))))
+        channel.fetch_message = self.fetch
+        self.enterContext(patch.object(self.gateway, "fetch_channel", new=AsyncMock(return_value=channel)))
+        self.fresh_guild = NS(id=10, owner_id=11, get_role=role_lookup, fetch_member=AsyncMock(return_value=author))
         self.enterContext(patch.object(self.gateway, "fetch_guild", new=AsyncMock(
-            return_value=NS(owner_id=11, fetch_member=AsyncMock(return_value=author)))))
+            return_value=self.fresh_guild)))
         assert self.gateway.review is not None
         self.queue = self.gateway.review.queue
 
@@ -98,6 +100,61 @@ class ReviewGatewayTests(unittest.IsolatedAsyncioTestCase):
         await self.gateway.on_interaction(click)
         self.assertIn("refusé", click.edit_original_response.call_args.kwargs["content"])
         self.fetch.assert_awaited_once()
+
+    async def test_edit_returning_to_same_text_is_not_eligible(self):
+        await self.gateway.on_message(self.msg)
+        self.msg.edited_at = discord.utils.utcnow()
+        click = self.click(Decision.APPROVE_REPLY)
+        await self.gateway.on_interaction(click)
+        self.assertIn("refusé", click.edit_original_response.call_args.kwargs["content"])
+
+    async def test_fresh_missing_role_prevents_decision_even_if_cache_still_has_role(self):
+        await self.gateway.on_message(self.msg)
+        self.fresh_guild.get_role = lambda _: None
+        click = self.click(Decision.APPROVE_EXECUTION)
+        await self.gateway.on_interaction(click)
+        self.assertIn("refusé", click.edit_original_response.call_args.kwargs["content"])
+
+    async def purge_preview(self, member: Any = None, *, actor=11):
+        command = self.gateway.tree.get_command("purge-reviews", guild=self.gateway.target)
+        assert isinstance(command, discord.app_commands.Command)
+        interaction = self.click(Decision.REJECT, user=actor)
+        await command.callback(interaction, member)
+        return interaction.edit_original_response.call_args.kwargs.get("view")
+
+    async def test_purge_confirmation_member_is_scoped_and_server_revokes_the_rest(self):
+        await self.gateway.on_message(self.msg)
+        other = SourceMessage("10", "24", "51", "99")
+        now = int(time.time())
+        self.assertTrue(self.queue.offer(other, "synthetic", review_channel="23", now=now, expires=now + 60,
+                                         revision="first"))
+        self.assertIsNone(await self.purge_preview(actor=16))
+        self.assertIsNone(await self.purge_preview(" 16"))
+        cancelled = await self.purge_preview("16")
+        await cancelled.children[1].callback(self.click(Decision.REJECT))
+        view = await self.purge_preview("16")
+        denied = self.click(Decision.REJECT, user=99)
+        await view.children[0].callback(denied)
+        denied.response.send_message.assert_awaited_once()
+        confirmed = self.click(Decision.REJECT)
+        await view.children[0].callback(confirmed)
+        self.assertIn("révoquées", confirmed.edit_original_response.call_args.kwargs["content"])
+        replay = self.click(Decision.APPROVE_EXECUTION)
+        await self.gateway.on_interaction(replay)
+        self.fetch.assert_not_awaited()
+        other_card = ReviewMessage("10", "23", "61")
+        self.assertTrue(self.queue.bind(other, other_card, now=now))
+        self.assertEqual(self.queue.source_for(other_card, now=now, revision="first"), other)
+        all_requests = await self.purge_preview()
+        await all_requests.children[0].callback(self.click(Decision.REJECT))
+        self.assertIsNone(self.queue.source_for(other_card, now=now, revision="first"))
+
+    async def test_purge_checks_owner_again_at_confirmation(self):
+        view = await self.purge_preview()
+        self.fresh_guild.owner_id = 90
+        confirmed = self.click(Decision.REJECT)
+        await view.children[0].callback(confirmed)
+        self.assertIn("refusé", confirmed.edit_original_response.call_args.kwargs["content"])
 
     async def test_review_channel_drift_blocks_post_and_decision(self):
         extra = {"id": "90", "type": 0, "allow": "1024", "deny": "0"}

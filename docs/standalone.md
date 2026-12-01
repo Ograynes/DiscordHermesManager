@@ -14,6 +14,10 @@ Pour tester la file d’approbation, crée un salon texte dédié, par exemple `
 
 La carte contient un lien vers l’original, pas le texte. Les décisions sont persistées localement. **Ce parcours ne transmet encore aucune demande à Hermes**, même si elle est approuvée. Il ne monte pas les panneaux Hermes.
 
+Le propriétaire peut lancer `/purger-demandes`, laisser `id-membre` vide pour viser tout le serveur ou fournir l’identifiant Discord exact d’une personne, même si elle a quitté le serveur. Confirme dans la fenêtre privée sous deux minutes. La purge révoque les demandes en attente et les accords non consommés ; les cartes existantes restent visibles mais inactives. Pour arrêter l’écoute, relance `/deploy` sans confirmer l’écoute. Les anciennes cartes ne redeviennent pas valides si l’écoute est réactivée.
+
+Avant de revenir à une version du bot qui ne connaît que `/deploy`, retire uniquement la commande de guilde `purge-reviews` de cette application Discord dédiée, puis vérifie que `/deploy` reste enregistré. L’ancienne version refuse de démarrer tant qu’elle voit une commande de guilde inconnue. Ne supprime ni les ressources provisionnées ni le répertoire d’état.
+
 ## English
 
 This development build exposes `/deploy` without starting the Hermes Discord adapter. Use a Community test server, a dedicated Discord application, and a separate local state directory. Follow the [bootstrap prerequisites](bootstrap.md) and allow application commands when installing the app. Do not run two clients with the same bot.
@@ -27,3 +31,7 @@ The bot verifies the owner and permissions, creates private bootstrap resources 
 To test the review queue, create a dedicated text channel, such as `#hermes-approbations`. Set exactly two overwrites: deny View Channel to `@everyone`, then allow the bot as an individual member to view, send, and read message history. The owner and Discord administrators can still bypass these restrictions. Do not use the queue if this audience is unacceptable. Enable **Message Content Intent** for the application, then start the bot with `--review-channel-id "$REVIEW_CHANNEL_ID"`. The bot creates no requests without this argument and consent recorded through `/deploy`.
 
 The card links to the original message without copying the text. Decisions are saved locally. **This build does not dispatch approved requests to Hermes** or mount Hermes panels.
+
+The owner can run `/purge-reviews` and omit `member-id` for a server-wide purge, or enter the exact Discord user ID, even if the person left the server. Confirm in the private dialog within two minutes. Purging revokes pending requests and unconsumed approvals; existing cards remain visible but inactive. To stop listening, run `/deploy` without confirming ordinary-message access. Re-enabling access does not make old cards valid again.
+
+Before rolling back to a build that only knows `/deploy`, remove just the `purge-reviews` guild command from the dedicated Discord application, then verify that `/deploy` is still registered. The older build refuses to start while an unknown guild command exists. Do not remove the provisioned resources or state directory.
