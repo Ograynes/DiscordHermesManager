@@ -17,6 +17,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - run: python -m pip install -r requirements-standalone.txt
       - run: python -m compileall -q dhm_install dhm_panels tests
       - run: python -m unittest discover -s tests -v
 

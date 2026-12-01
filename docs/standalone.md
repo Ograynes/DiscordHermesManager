@@ -1,0 +1,29 @@
+# Bot Discord autonome / Standalone Discord bot
+
+## Français
+
+Cette version de développement expose `/deploy` sans démarrer la passerelle Discord de Hermes. Utilise un serveur de test en mode Communauté, une application Discord dédiée, et un répertoire d’état local distinct. Suis les [prérequis du bootstrap](bootstrap.md) et autorise les commandes de l’application lors de son installation. Ne lance pas deux clients avec le même bot.
+
+1. Dans un venv Python, exécute `python -m pip install -r requirements-standalone.txt`.
+2. Fournis le token localement via `DHM_DISCORD_BOT_TOKEN`. Exécute `python -m dhm_install.standalone --guild-id "$GUILD_ID" --state-dir "$STATE_DIR"` depuis le clone.
+3. En tant que propriétaire du serveur, lance `/deploy`. Choisis le périmètre et un rôle OP géré manuellement. Confirme séparément si tu veux enregistrer le choix d’écouter les messages ordinaires. Vérifie l’aperçu, puis confirme ou annule.
+
+Le bot vérifie le propriétaire et les permissions, crée les ressources privées du bootstrap si nécessaire, et conserve les choix dans `gateway-policy.json`. Il n’attribue aucun rôle.
+
+Pour tester la file d’approbation, crée un salon texte dédié, par exemple `#hermes-approbations`. Configure exactement deux dérogations : `@everyone` ne peut pas voir le salon ; le bot, par dérogation individuelle, peut le voir, y écrire et lire son historique. Le propriétaire et les administrateurs Discord peuvent toujours contourner ces restrictions. N’utilise pas ce parcours si cette audience n’est pas acceptable. Active **Message Content Intent** pour l’application, puis démarre le bot avec `--review-channel-id "$REVIEW_CHANNEL_ID"`. Sans cet argument ou sans consentement enregistré dans `/deploy`, aucune demande n’est créée.
+
+La carte contient un lien vers l’original, pas le texte. Les décisions sont persistées localement. **Ce parcours ne transmet encore aucune demande à Hermes**, même si elle est approuvée. Il ne monte pas les panneaux Hermes.
+
+## English
+
+This development build exposes `/deploy` without starting the Hermes Discord adapter. Use a Community test server, a dedicated Discord application, and a separate local state directory. Follow the [bootstrap prerequisites](bootstrap.md) and allow application commands when installing the app. Do not run two clients with the same bot.
+
+1. In a Python virtual environment, run `python -m pip install -r requirements-standalone.txt`.
+2. Provide the token locally via `DHM_DISCORD_BOT_TOKEN`. From the clone, run `python -m dhm_install.standalone --guild-id "$GUILD_ID" --state-dir "$STATE_DIR"`.
+3. As the server owner, run `/deploy`. Choose the scope and a manually managed OP role. Confirm ordinary-message access separately if you want to save that choice. Review the preview, then confirm or cancel.
+
+The bot verifies the owner and permissions, creates private bootstrap resources as needed, and saves the choices in `gateway-policy.json`. It does not assign roles.
+
+To test the review queue, create a dedicated text channel, such as `#hermes-approbations`. Set exactly two overwrites: deny View Channel to `@everyone`, then allow the bot as an individual member to view, send, and read message history. The owner and Discord administrators can still bypass these restrictions. Do not use the queue if this audience is unacceptable. Enable **Message Content Intent** for the application, then start the bot with `--review-channel-id "$REVIEW_CHANNEL_ID"`. The bot creates no requests without this argument and consent recorded through `/deploy`.
+
+The card links to the original message without copying the text. Decisions are saved locally. **This build does not dispatch approved requests to Hermes** or mount Hermes panels.

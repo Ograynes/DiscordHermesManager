@@ -218,10 +218,17 @@ def reconcile_observed(api: API, scope: Preflight, data: dict, journal: Path, ch
             raise SetupError(f"A resource conflicts with the required {slot}; refusing to adopt or change it.")
 
 
-def setup(api: API, directory: Path, guild_id: str, *, check: bool = False) -> dict:
+def setup(api: API, directory: Path, guild_id: str, *, check: bool = False,
+          expected_owner: str | None = None, required_role: str | None = None) -> dict:
     guild_id = snowflake(guild_id)
     with locked(directory):
         scope = preflight(api, guild_id)
+        if expected_owner is not None and scope.owner != expected_owner:
+            raise SetupError("Only the current server owner can confirm deployment.")
+        if required_role is not None:
+            role = scope.roles.get(required_role)
+            if required_role == scope.guild or role is None or role.get("managed") is not False:
+                raise SetupError("Choose a current, manually managed role other than @everyone.")
         journal = directory / JOURNAL
         data = open_journal(directory, scope.guild, scope.bot, scope.application, scope.owner)
         reconcile_observed(api, scope, data, journal, check)

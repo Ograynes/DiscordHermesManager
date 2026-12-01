@@ -1,0 +1,165 @@
+"""Discord transport for the standalone bot's private review queue."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+
+import discord
+
+from .discord import SetupError, snowflake
+from .prompt_approvals import Decision, PromptApprovals, ReviewMessage, SourceMessage
+
+PREFIX = "dhm-review:v1:"
+TTL = 15 * 60
+NO_MENTIONS = discord.AllowedMentions.none()
+LABELS = {
+    Decision.APPROVE_REPLY: "Réponse seule / Reply only",
+    Decision.APPROVE_EXECUTION: "Exécution / Execute",
+    Decision.REJECT: "Refuser / Reject",
+}
+VIEW_CHANNEL = 1 << 10
+
+
+class ReviewGateway:
+    def __init__(self, client, deployment, review_id: str):
+        self.client = client
+        self.deployment = deployment
+        self.review_id = snowflake(review_id)
+        self.queue = PromptApprovals(deployment.directory / "prompt-approvals.sqlite")
+        self._lock = deployment.policy_lock
+
+    async def verified_review(self):
+        user = self.client.user
+        if user is None:
+            return None
+        raw = await asyncio.to_thread(self.deployment.api.request, "GET", f"/channels/{self.review_id}")
+        if (raw.get("id"), raw.get("guild_id"), raw.get("type")) != (
+                self.review_id, self.deployment.guild_id, 0):
+            return None
+        overwrites = raw.get("permission_overwrites")
+        if not isinstance(overwrites, list) or len(overwrites) != 2:
+            return None
+        identities = {(entry.get("id"), entry.get("type")): entry for entry in overwrites}
+        public = identities.get((self.deployment.guild_id, 0), {})
+        bot = identities.get((str(user.id), 1), {})
+        if (int(public.get("allow", "0")) & VIEW_CHANNEL or not int(public.get("deny", "0")) & VIEW_CHANNEL
+                or not int(bot.get("allow", "0")) & VIEW_CHANNEL or int(bot.get("deny", "0")) & VIEW_CHANNEL):
+            return None
+        return self.client.get_partial_messageable(int(self.review_id), guild_id=int(self.deployment.guild_id))
+
+    def eligible(self, message, policy, *, member=None):
+        guild = message.guild
+        user = self.client.user
+        author = member if member is not None else message.author
+        if (guild is None or str(guild.id) != self.deployment.guild_id or user is None
+                or message.author.bot or message.webhook_id is not None or not message.content.strip()
+                or not isinstance(author, discord.Member) or author.id != message.author.id):
+            return False
+        scope = policy.get("scope") if policy else None
+        if (not isinstance(scope, dict) or policy.get("ordinary_messages_requested") is not True
+                or scope.get("guild_id") != str(guild.id) or scope.get("bot_id") != str(user.id)
+                or scope.get("guild_owner_id") != str(guild.owner_id) or not policy.get("revision")):
+            return False
+        op = guild.get_role(int(snowflake(policy.get("op_role_id"))))
+        if op is None or op.managed or op.is_default() or op in author.roles or author.id == guild.owner_id:
+            return False
+        channel = message.channel
+        parent = channel.parent if isinstance(channel, discord.Thread) else channel
+        # Unknown ancestry is not an invitation to accept the message.
+        if not isinstance(parent, (discord.TextChannel, discord.ForumChannel)):
+            return False
+        blocked = {self.review_id, scope.get("config_channel_id"), scope.get("kanban_forum_id")}
+        if str(channel.id) in blocked or str(parent.id) in blocked:
+            return False
+        return policy.get("entire_guild") is True or str(parent.category_id) == scope.get("category_id")
+
+    async def offer(self, message):
+        try:
+            async with self._lock:
+                policy = await asyncio.to_thread(self.deployment.current)
+                if not self.eligible(message, policy):
+                    return
+                review = await self.verified_review()
+                if review is None:
+                    return
+                source = SourceMessage(str(message.guild.id), str(message.channel.id), str(message.id), str(message.author.id))
+                now = int(time.time())
+                reserved = await asyncio.to_thread(self.queue.offer, source, message.content,
+                                                   review_channel=self.review_id, now=now, expires=now + TTL,
+                                                   revision=policy["revision"])
+                if not reserved:
+                    return
+                view = discord.ui.View(timeout=None)
+                for decision, label in LABELS.items():
+                    view.add_item(discord.ui.Button(label=label, custom_id=PREFIX + decision.value,
+                                                   style=discord.ButtonStyle.danger if decision is Decision.APPROVE_EXECUTION
+                                                   else discord.ButtonStyle.secondary))
+                try:
+                    link = f"https://discord.com/channels/{source.guild_id}/{source.channel_id}/{source.message_id}"
+                    sent = await review.send(f"**Demande Hermes / Hermes request**\n<{link}>\n"
+                                             "Décision seulement, aucun envoi à Hermes.\n"
+                                             "Records a decision only; nothing is sent to Hermes.", view=view,
+                                             allowed_mentions=NO_MENTIONS, nonce=source.message_id)
+                    observed = await review.fetch_message(sent.id)
+                    if (observed.id == sent.id and str(observed.channel.id) == self.review_id
+                            and self.client.user is not None and observed.author.id == self.client.user.id):
+                        await asyncio.to_thread(self.queue.bind, source, ReviewMessage(source.guild_id, self.review_id,
+                                                str(observed.id)), now=int(time.time()))
+                finally:
+                    view.stop()
+        except (discord.HTTPException, SetupError, ValueError, TypeError):
+            # Unconfirmed publications are not retried. Never log prompt text.
+            return
+
+    async def decide(self, interaction):
+        payload = interaction.data or {}
+        custom = payload.get("custom_id")
+        if (interaction.type != discord.InteractionType.component or payload.get("component_type") != 2
+                or not isinstance(custom, str) or not custom.startswith(PREFIX)):
+            return
+        fr = interaction.locale == discord.Locale.french
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        outcome = ("Demande indisponible ou accès refusé." if fr else "Request unavailable or access denied.")
+        try:
+            async with self._lock:
+                message = interaction.message
+                bot = self.client.user
+                if (interaction.guild_id == int(self.deployment.guild_id) and interaction.channel_id == int(self.review_id)
+                        and message is not None and bot is not None and message.author.id == bot.id):
+                    policy = await asyncio.to_thread(self.deployment.current)
+                    if (policy and policy.get("revision") and policy.get("ordinary_messages_requested") is True
+                            and await self.verified_review()):
+                        guild = await self.client.fetch_guild(interaction.guild_id)
+                        if (policy.get("scope", {}).get("guild_owner_id") != str(guild.owner_id)
+                                or interaction.user.id != guild.owner_id):
+                            raise SetupError("Deployment owner changed")
+                        review = ReviewMessage(self.deployment.guild_id, self.review_id, str(message.id))
+                        choice = Decision(custom[len(PREFIX):])
+                        fetched_text = None
+                        if choice is not Decision.REJECT:
+                            original = await asyncio.to_thread(self.queue.source_for, review,
+                                                               now=int(time.time()), revision=policy["revision"])
+                            if original is None:
+                                raise SetupError("Review expired or no longer pending")
+                            channel = await self.client.fetch_channel(int(original.channel_id))
+                            fetched = await channel.fetch_message(int(original.message_id))
+                            if SourceMessage(str(fetched.guild.id) if fetched.guild else "", str(fetched.channel.id),
+                                             str(fetched.id), str(fetched.author.id)) != original:
+                                raise SetupError("Source identity changed")
+                            member = await guild.fetch_member(int(original.author_id))
+                            if not self.eligible(fetched, policy, member=member):
+                                raise SetupError("Source no longer matches policy")
+                            fetched_text = fetched.content
+                        source = await asyncio.to_thread(self.queue.decide, review, choice,
+                                                         actor_id=str(interaction.user.id), current_owner_id=str(guild.owner_id),
+                                                         now=int(time.time()), revision=policy["revision"], fetched_text=fetched_text)
+                        if source is not None:
+                            if choice is Decision.REJECT:
+                                outcome = "Demande refusée." if fr else "Request rejected."
+                            else:
+                                outcome = ("Accord enregistré. Aucun envoi à Hermes : moteur non connecté." if fr else
+                                           "Approval saved. Nothing was sent: the Hermes engine is not connected.")
+        except (discord.HTTPException, SetupError, ValueError, TypeError):
+            pass
+        await interaction.edit_original_response(content=outcome, allowed_mentions=NO_MENTIONS)
