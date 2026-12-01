@@ -10,8 +10,9 @@ from enum import Enum
 from typing import Protocol
 
 from .components import (PREFIX, Action, ConfigSummary, KanbanStatus, MessageCallback,
-                         PublicEvent, Response, config_view, details_view, kanban_view,
+                         PublicEvent, Response, config_view, details_view, execution_view, kanban_view,
                          notice, objective_modal, thread_panel)
+from .i18n import EN as EN_DEFAULT, normalize_locale, policy_text, t
 from .modes import Actor, Mode, PolicyError, Scope, ThreadState, ThreadStore, control, set_mode, snowflake, start
 from .objective import ObjectiveLedger
 
@@ -22,6 +23,7 @@ class Surface(str, Enum):
     KANBAN = "kanban"
     PROJECTS = "projects"
     EXTENSIONS = "extensions"
+    EXECUTION = "execution"
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,10 @@ class Views(Protocol):
 
     def kanban(self, scope: Scope, actor: Actor) -> tuple[KanbanStatus, ...] | Mapping[KanbanStatus, int] | None:
         """Return status projections for the mapped board; never the global/default board."""
+        ...
+
+    def execution(self, scope: Scope, actor: Actor) -> Mapping[str, int] | None:
+        """Return redacted review/execution decision counts for the provisioned server, or None."""
         ...
 
     def events(self, scope: Scope, actor: Actor) -> tuple[PublicEvent, ...] | None:
@@ -127,7 +133,7 @@ def _decode(raw: Mapping[str, object], data: dict[str, object], scope: Scope) ->
     return Click(interaction_id, message_id, actor, action, revision)
 
 
-_SHARED = {Action.CONFIG: Surface.CONFIG, Action.KANBAN: Surface.KANBAN}
+_SHARED = {Action.CONFIG: Surface.CONFIG, Action.KANBAN: Surface.KANBAN, Action.EXECUTION: Surface.EXECUTION}
 _NO_ACCESS = "These controls are unavailable here or you do not have the configured role."
 _NO_VIEW = "No data source is connected for this panel."
 
@@ -149,49 +155,55 @@ class PanelRouter:
         self.restricted_text = restricted_text
         self.objective = objective
 
-    def route(self, raw: Mapping[str, object], observed: Scope | None) -> Response | None:
-        """None means not our namespace; an invalid owned interaction is denied privately."""
+    def route(self, raw: Mapping[str, object], observed: Scope | None, *, lang: str = EN_DEFAULT) -> Response | None:
+        """None means not our namespace; an invalid owned interaction is denied privately.
+
+        `lang` is the Discord locale of the private interaction (or the source message
+        language for message-driven replies); persisted keys never depend on it.
+        """
+        lang = normalize_locale(lang)
+        denied, no_view = t(lang, "notice.denied"), t(lang, "notice.no_view")
         data = raw.get("data")
         custom = data.get("custom_id") if isinstance(data, dict) else None
         if not isinstance(custom, str) or not custom.startswith(PREFIX):
             return None
         if observed is None or observed.guild_id != self.guild_id or len(custom) > 100:
-            return notice(_NO_ACCESS)
+            return notice(denied)
         try:
             click = _decode(raw, _dict(data), observed)
         except (KeyError, TypeError, ValueError):
-            return notice("Invalid panel interaction.")
+            return notice(t(lang, "notice.invalid"))
         if self.role_id not in click.actor.role_ids:
-            return notice(_NO_ACCESS)
+            return notice(denied)
         binding = self.bindings.get(click.message_id)
         surface = _SHARED.get(click.action, Surface.THREAD)
         if (binding is None or binding.scope != observed or binding.surface != surface
                 or (surface == Surface.THREAD and (observed.thread_id is None or self.store is None))
-                or (surface == Surface.CONFIG and observed.thread_id is not None)):
-            return notice(_NO_ACCESS)
+                or (surface in (Surface.CONFIG, Surface.EXECUTION) and observed.thread_id is not None)):
+            return notice(denied)
         if self.store is None:
             # Landing views are idempotent reads; no thread state or receipts are required.
-            return self._read_view(click, observed)
+            return self._read_view(click, observed, lang)
         try:
-            return self._handle(click, observed)
+            return self._handle(click, observed, lang)
         except sqlite3.OperationalError as exc:
             if exc.sqlite_errorcode in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-                return notice("A run is busy. Retry this control after the current step finishes.")
+                return notice(t(lang, "notice.busy"))
             raise
 
-    def _handle(self, click: Click, observed: Scope) -> Response:
+    def _handle(self, click: Click, observed: Scope, lang: str) -> Response:
         # No backend work under the SQLite write lock for read-only views.
         store = self.store
         assert store is not None
         with store.transaction(timeout=0.25) as tx:
             if not tx.claim(click.id):
-                return notice("This interaction was already processed.")
-            if click.action not in (Action.CONFIG, Action.KANBAN, Action.DETAILS):
+                return notice(t(lang, "notice.already"))
+            if click.action not in (Action.CONFIG, Action.KANBAN, Action.EXECUTION, Action.DETAILS):
                 state = tx.read(observed)
                 if click.action == Action.SUBMIT and state.control_revision != click.revision:
-                    return notice("This form is not available. Open Start again.")
+                    return notice(t(lang, "notice.form"))
                 if click.action == Action.REFRESH or state.control_revision != click.revision:
-                    return self._update(state)
+                    return self._update(state, lang)
                 try:
                     if click.action == Action.START:
                         if not self.objective_available:
@@ -199,7 +211,7 @@ class PanelRouter:
                         if state.mode != Mode.OBJECTIVE or state.active:
                             raise PolicyError("Select Objectif and stop any active objective first.")
                         tx.open_form(click.id, observed, click.message_id, click.actor.user_id, click.revision)
-                        return objective_modal(click.revision, click.id)
+                        return objective_modal(click.revision, click.id, lang=lang)
                     if click.action == Action.SUBMIT:
                         if not self.objective_available:
                             raise PolicyError("No objective backend is connected.")
@@ -225,38 +237,41 @@ class PanelRouter:
                             raise PolicyError("This thread does not have an objective grant.")
                         else:
                             update = control(state, click.action.value)
-                    return self._update(tx.put(observed, state, update))
+                    return self._update(tx.put(observed, state, update), lang)
                 except PolicyError as exc:
-                    return notice(str(exc))
-        return self._read_view(click, observed)
+                    return notice(policy_text(lang, str(exc)))
+        return self._read_view(click, observed, lang)
 
-    def _update(self, state: ThreadState) -> MessageCallback:
+    def _update(self, state: ThreadState, lang: str) -> MessageCallback:
         return {"type": 7, "data": thread_panel(state, self.objective_available,
-                                                  restricted_text=self.restricted_text)}
+                                                  restricted_text=self.restricted_text, lang=lang)}
 
-    def _read_view(self, click: Click, scope: Scope) -> MessageCallback:
+    def _read_view(self, click: Click, scope: Scope, lang: str) -> MessageCallback:
         if self.views is None:
-            return notice(_NO_VIEW)
+            return notice(t(lang, "notice.no_view"))
         try:
             if click.action == Action.CONFIG:
                 config = self.views.configuration(scope, click.actor)
-                return notice(config_view(config) if config is not None else _NO_VIEW)
+                return notice(config_view(config, lang=lang) if config is not None else t(lang, "notice.no_view"))
             if click.action == Action.KANBAN:
                 statuses = self.views.kanban(scope, click.actor)
-                return notice(kanban_view(statuses) if statuses is not None else _NO_VIEW)
+                return notice(kanban_view(statuses, lang=lang) if statuses is not None else t(lang, "notice.no_view"))
+            if click.action == Action.EXECUTION:
+                counts = self.views.execution(scope, click.actor)
+                return notice(execution_view(counts, lang=lang) if counts is not None else t(lang, "notice.no_view"))
             events = self.views.events(scope, click.actor)
-            text = details_view(events) if events is not None else _NO_VIEW
+            text = details_view(events, lang=lang) if events is not None else t(lang, "notice.no_view")
             if self.objective is not None:
                 ledger, sid = self.objective
                 evidence = ledger.evidence(scope, sid, click.actor.user_id)
                 if evidence:
                     lines = [f"{i}. `{step}`" for i, step in enumerate(
                         (item.replace("`", "'").replace("@", "＠") for item in evidence), 1)]
-                    text += "\n\n**Recorded plan draft — not executed**\n" + "\n".join(lines)
+                    text += f"\n\n{t(lang, 'thread.evidence.plan')}\n" + "\n".join(lines)
                 document = ledger.document_evidence(scope, sid, click.actor.user_id, click.revision)
                 if document:
-                    text += (f"\n\n**Verified document evidence** (`{document.operation.value}`)\n"
-                             f"{document.size} bytes · SHA-256 `{document.sha256}`")
+                    text += "\n\n" + t(lang, "thread.evidence.document", operation=document.operation.value,
+                                       size=document.size, sha256=document.sha256)
             return notice(text)
         except Exception:
-            return notice("The data source could not be read.")
+            return notice(t(lang, "notice.read_failed"))

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from pathlib import Path
+import sqlite3
 
-from .components import ConfigSummary, KanbanStatus
+from .components import APPROVAL_STATES, ConfigSummary, KanbanStatus
 from .kanban_source import approved_board, board_path, board_reader
 from .modes import Actor, Scope
 
 _STATUSES = {status.value: status for status in KanbanStatus}
+APPROVALS_DB = "prompt-approvals.sqlite"
 
 
 class HermesViews:
@@ -44,6 +47,32 @@ class HermesViews:
         for status, count in stats.items():
             key = _STATUSES.get(status, KanbanStatus.OTHER)
             counts[key] = counts.get(key, 0) + count
+        return counts
+
+    def execution(self, scope: Scope, actor: Actor) -> dict[str, int] | None:
+        """Counts of review/execution decisions for the provisioned server, read from the
+        stand-alone bot's real approvals ledger (prompt-approvals.sqlite) in read-only mode.
+
+        Only the closed state vocabulary crosses over: no message IDs, text, digests,
+        audience hashes or author IDs leave Hermes. A missing or unreadable store means
+        "unavailable", never a fabricated projection.
+        """
+        path = self.directory / APPROVALS_DB
+        if not path.is_file():
+            return None
+        try:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.5)) as conn:
+                rows = conn.execute(
+                    "SELECT state, COUNT(*) FROM prompt_approvals WHERE guild = ? GROUP BY state",
+                    (scope.guild_id,),
+                ).fetchall()
+        except (sqlite3.Error, OSError, ValueError):
+            return None
+        counts: dict[str, int] = {}
+        for state, count in rows:
+            if state not in APPROVAL_STATES or type(count) is not int:
+                return None
+            counts[state] = count
         return counts
 
     def events(self, scope: Scope, actor: Actor) -> None:

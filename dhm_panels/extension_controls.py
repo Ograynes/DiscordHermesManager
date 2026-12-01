@@ -8,20 +8,22 @@ import time
 
 from .components import PREFIX, Row, message, notice
 from .extension_inventory import SkillChoice
+from .i18n import EN as EN_DEFAULT, normalize_locale, t
 from .profile_config import EditRefused
 from .routes import Surface
 
 EXTENSION_PREFIX = f"{PREFIX}extensions:"
 _OPEN = {f"{EXTENSION_PREFIX}{kind}": kind for kind in ("plugins", "skills")}
 _PICK = re.compile(rf"{re.escape(EXTENSION_PREFIX)}skill:([0-9a-f]{{32}})")
-_DENIED = "These controls are unavailable here or you do not have the configured role."
 _PAGE_SIZE = 20
 
 
-def extensions_panel():
-    return message("## Hermes Plugins & Skills\nOpen a private inventory for this Hermes profile.",
+def extensions_panel(*, lang: str = EN_DEFAULT):
+    lang = normalize_locale(lang)
+    return message(f"{t(lang, 'panel.extensions.title')}\n{t(lang, 'panel.extensions.body')}",
                    {"type": 1, "components": [
-                       {"type": 2, "style": 2, "label": kind.title(), "custom_id": custom, "disabled": False}
+                       {"type": 2, "style": 2, "label": t(lang, f"panel.extensions.{kind}"), "custom_id": custom,
+                        "disabled": False}
                        for custom, kind in _OPEN.items()]})
 
 
@@ -46,31 +48,33 @@ class ExtensionControls:
         return (not rt.bot.is_closed()
                 and rt._prepare(interaction, landing, surface=Surface.EXTENSIONS) is not None)
 
-    async def handle(self, interaction, custom):
+    async def handle(self, interaction, custom, *, lang: str = EN_DEFAULT):
+        lang = normalize_locale(lang)
         if interaction.data.get("component_type") == 2 and custom in _OPEN:
             if self._authorized(interaction) and not interaction.message.flags.ephemeral:
-                return await self._open(interaction, _OPEN[custom])
+                return await self._open(interaction, _OPEN[custom], lang=lang)
         elif interaction.data.get("component_type") == 3 and (match := _PICK.fullmatch(custom)):
-            if await self._toggle(interaction, match[1]):
+            if await self._toggle(interaction, match[1], lang=lang):
                 return None
-        return notice(_DENIED)
+        return notice(t(lang, "notice.denied"))
 
-    async def _open(self, interaction, kind):
+    async def _open(self, interaction, kind, *, lang: str = EN_DEFAULT):
+        lang = normalize_locale(lang)
         scope = (str(interaction.guild_id), str(interaction.channel_id))
         try:
             inventory = await asyncio.wait_for(asyncio.to_thread(self.inventory.inventory, kind, scope), timeout=1.5)
         except (Exception, SystemExit):
-            return notice("The local inventory could not be read.")
+            return notice(t(lang, "ext.inventory_unreadable"))
         if not self._authorized(interaction):
-            return notice(_DENIED)
+            return notice(t(lang, "notice.denied"))
         shown = inventory.entries[:_PAGE_SIZE]
-        text = f"## Hermes {kind.title()}\nShowing {len(shown)} of {inventory.total} native inventory entries."
+        text = t(lang, f"ext.{kind}.title") + "\n" + t(lang, "ext.showing", shown=len(shown), total=inventory.total)
         if shown:
             text += "\n" + "\n".join(f"• `{name}` — {status}" for name, status in shown)
         if kind == "plugins":
-            return notice(text + "\nRead-only. Selection is not proof of runtime activation. Manage plugins locally in Hermes.")
+            return notice(text + "\n" + t(lang, "ext.plugins_footer"))
         if not inventory.choices:
-            return notice(text + "\nAvailability on Discord. No locally approved skill toggles are available.")
+            return notice(text + "\n" + t(lang, "ext.no_toggles"))
 
         token, now = secrets.token_hex(16), time.monotonic()
         self.editors = {key: editor for key, editor in self.editors.items() if editor.expires > now}
@@ -81,11 +85,11 @@ class ExtensionControls:
                                      scope, now + 300, inventory.revision, choices)
         row: Row = {"type": 1, "components": [{
             "type": 3, "custom_id": f"{EXTENSION_PREFIX}skill:{token}",
-            "placeholder": "Change skill availability on Discord", "min_values": 1, "max_values": 1,
-            "options": [{"label": f"{'Disable' if choice.enabled else 'Enable'} {choice.name}",
+            "placeholder": t(lang, "ext.placeholder"), "min_values": 1, "max_values": 1,
+            "options": [{"label": t(lang, "ext.disable" if choice.enabled else "ext.enable", name=choice.name),
                          "value": value, "default": False} for value, choice in choices.items()],
         }]}
-        text += "\nA selection saves immediately, for Discord only. Reopen Skills for each additional change."
+        text += "\n" + t(lang, "ext.hint")
         return {"type": 4, "data": message(text, row, private=True)}
 
     def _selection(self, interaction, token):
@@ -101,7 +105,8 @@ class ExtensionControls:
         choice = editor.choices.get(values[0])
         return (editor, choice) if choice is not None else None
 
-    async def _toggle(self, interaction, token):
+    async def _toggle(self, interaction, token, *, lang: str = EN_DEFAULT):
+        lang = normalize_locale(lang)
         selection = self._selection(interaction, token)
         if selection is None:
             return False
@@ -116,15 +121,15 @@ class ExtensionControls:
 
         try:
             if not self._authorized(interaction, editor.landing) or not await rt.extension_write_access(interaction):
-                raise EditRefused(_DENIED)
+                raise EditRefused(t(lang, "notice.denied"))
             if not self._authorized(interaction, editor.landing):
-                raise EditRefused(_DENIED)
+                raise EditRefused(t(lang, "notice.denied"))
             # Never time out an acknowledged worker: it could still write after a failure reply.
             await asyncio.to_thread(self.inventory.apply, editor.revision, editor.scope, choice)
-            result = "Saved and verified for Discord in this Hermes profile. Reopen Skills to see the change."
+            result = t(lang, "ext.saved")
         except EditRefused as exc:
             result = str(exc)
         except (Exception, SystemExit):
-            result = "The skill change could not be confirmed. Check Hermes locally before retrying."
+            result = t(lang, "ext.failed")
         await rt.reply_to_deferred(interaction, notice(result))
         return True

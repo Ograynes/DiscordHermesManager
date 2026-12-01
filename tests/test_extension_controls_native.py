@@ -102,7 +102,10 @@ class NativeExtensionControlsTests(fixture.RuntimeFixture):
         assert menu is not None
         self.assertEqual([(o["label"], o["value"]) for o in menu["options"]], [("Disable aaa-reviewed", "0")])
         self.assertIn("Saved and verified", await self.select(menu, msg, "0"))
-        self.guild.fetch_member.assert_awaited_once_with(100)
+        # The server-side OP gate re-fetches the member on the interaction, and the
+        # write gate re-fetches it again before mutating.
+        self.guild.fetch_member.assert_awaited_with(100)
+        self.assertGreaterEqual(self.guild.fetch_member.await_count, 2)
         after = read_user_config_raw(self.config_path)
         before["skills"]["platform_disabled"]["discord"].append("aaa-reviewed")
         self.assertEqual(after, before)

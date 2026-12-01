@@ -12,11 +12,12 @@ from ..dhm_install.cli import PLUGIN_NAME
 from ..dhm_install.discord import API, DiscordAPI, SetupError
 from ..dhm_install.provision import (CHANNELS, CHANNEL_ACCESS, VIEW_CHANNEL, role_payload, topic)
 from ..dhm_install.state import SCOPE, SLOTS, locked, open_journal, read, write
-from .components import PREFIX, config_panel, kanban_panel, notice
+from .components import PREFIX, config_panel, execution_panel, kanban_panel, notice
 from .config_controls import EDITOR_PREFIX, OPEN_CONFIG, ConfigControls
 from .extension_controls import EXTENSION_PREFIX, ExtensionControls, extensions_panel
 from .extension_inventory import ExtensionInventory
 from .hermes_views import HermesViews
+from .i18n import EN as EN_DEFAULT, normalize_locale, t
 from .kanban_controls import KanbanControls
 from .kanban_source import approved_board
 from .kanban_tasks import TASK_PREFIX, reconcile
@@ -33,9 +34,12 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 PANEL_STATE = "panels.json"
 _PANEL_SLOTS = {Surface.CONFIG: "config_channel", Surface.KANBAN: "kanban_forum",
-                Surface.PROJECTS: "config_channel", Surface.EXTENSIONS: "config_channel"}
+                Surface.PROJECTS: "config_channel", Surface.EXTENSIONS: "config_channel",
+                Surface.EXECUTION: "config_channel"}
 _PANEL_LAYOUTS = {Surface.CONFIG: config_panel, Surface.KANBAN: kanban_panel,
-                  Surface.PROJECTS: projects_panel, Surface.EXTENSIONS: extensions_panel}
+                  Surface.PROJECTS: projects_panel, Surface.EXTENSIONS: extensions_panel,
+                  Surface.EXECUTION: execution_panel}
+_NONCE_SUFFIX = {Surface.PROJECTS: "p", Surface.EXTENSIONS: "e", Surface.EXECUTION: "x"}
 _DENIED = "These controls are unavailable here or you do not have the configured role."
 KANBAN_SYNC_SECONDS = 60
 
@@ -200,6 +204,42 @@ class DiscordPanels:
         }
         return self._overwrites(channel) == expected
 
+    async def current_access(self, interaction):
+        """Fresh server-side OP gate for reserved interactions.
+
+        Guild, bot/application, the exact managed OP role, the member and the channel are
+        re-fetched from Discord on every interaction: an interaction payload snapshot, a
+        cache or a visible button is never authorization. On absent or divergent proof the
+        interaction is refused without any effect.
+        """
+        install = _installation(self.directory)
+        if install is None:
+            return False
+        provision, journal = install
+        if (str(interaction.guild_id) != provision["guild_id"]
+                or str(interaction.application_id) != provision["application_id"]
+                or self._guild(provision, journal) is None):
+            return False
+        channel = interaction.channel
+        if isinstance(channel, self.discord.Thread) and str(channel.parent_id) == provision["kanban_forum_id"]:
+            slot = "kanban_forum"
+        elif str(interaction.channel_id) == provision["config_channel_id"]:
+            slot = "config_channel"
+        else:
+            return False
+        fresh = await self.bot.fetch_guild(int(provision["guild_id"]), with_counts=False)
+        if (str(fresh.id) != provision["guild_id"] or str(fresh.owner_id) != provision["guild_owner_id"]
+                or not self._managed_role(fresh.get_role(int(provision["admin_role_id"])), journal)):
+            return False
+        member, parent = await asyncio.gather(fresh.fetch_member(interaction.user.id),
+                                              fresh.fetch_channel(int(provision[f"{slot}_id"])))
+        return (member.id == interaction.user.id and member.guild.id == fresh.id
+                and not (member.bot or member.pending or member.is_timed_out())
+                and provision["admin_role_id"] in {str(role.id) for role in member.roles}
+                and self._managed_channel(parent, fresh, provision, journal, slot)
+                and parent.permissions_for(member).view_channel and _installation(self.directory) == install
+                and self._guild(provision, journal) is not None)
+
     async def mount(self):
         async with self.mount_lock:
             try:
@@ -214,7 +254,8 @@ class DiscordPanels:
                 with locked(self.directory):
                     if _installation(self.directory) != install:
                         return
-                    await self._mount(guild, provision, journal)
+                    lang = normalize_locale(getattr(guild, "locale", None))
+                    await self._mount(guild, provision, journal, lang)
             except (SetupError, OSError, self.discord.HTTPException):
                 log.warning("DiscordHermesManager could not mount panels; check local state and Discord access")
 
@@ -268,9 +309,50 @@ class DiscordPanels:
             except (SetupError, OSError, ImportError, AttributeError, sqlite3.Error, self.discord.DiscordException):
                 log.warning("DiscordHermesManager could not sync Kanban task cards; check board, private forum and state")
 
-    async def _mount(self, guild, provision, journal):
+    async def _binding_alive(self, guild, provision, journal, surface, slot, receipt) -> bool:
+        """Reconcile one recorded panel binding with its real Discord message.
+
+        After a restart the stored receipt is only kept if the message still exists,
+        is still authored by the provisioned bot, is still a Components V2 message in
+        the same managed channel/thread. Anything else is drift, not a rebind target.
+        """
+        try:
+            channel = await guild.fetch_channel(int(provision[f"{slot}_id"]))
+            if not self._managed_channel(channel, guild, provision, journal, slot):
+                return False
+            if surface == Surface.KANBAN:
+                thread = guild.get_channel(int(receipt["thread_id"]))
+                if thread is None:
+                    thread = await guild.fetch_channel(int(receipt["thread_id"]))
+                if thread is None:
+                    return False
+                message = await thread.fetch_message(int(receipt["message_id"]))
+                owner = thread
+            else:
+                message = await channel.fetch_message(int(receipt["message_id"]))
+                owner = channel
+            return (message is not None and str(message.id) == str(receipt["message_id"])
+                    and str(message.author.id) == provision["bot_id"] and message.flags.components_v2
+                    and message.channel.id == owner.id
+                    and (surface == Surface.KANBAN) == (str(receipt.get("thread_id")) == str(receipt["message_id"])))
+        except (SetupError, self.discord.HTTPException, AttributeError, KeyError, TypeError, ValueError):
+            return False
+
+    async def _mount(self, guild, provision, journal, lang=EN_DEFAULT):
         entries, _ = _bindings(self.directory, provision)
         state_path = self.directory / PANEL_STATE
+        # After a restart, reconcile recorded bindings with their real sources before
+        # publishing anything: a missing or diverged panel is dropped and republished
+        # below; an uncertain publication (None) is never retried.
+        drifted = [surface for surface, slot in _PANEL_SLOTS.items()
+                   if (receipt := entries.get(surface.value)) is not None
+                   and not await self._binding_alive(guild, provision, journal, surface, slot, receipt)]
+        if drifted:
+            for surface in drifted:
+                log.warning("DiscordHermesManager: recorded %s panel no longer matches Discord; republishing",
+                            surface.value)
+                del entries[surface.value]
+            write(state_path, {"scope": provision, "panels": entries})
         for surface, slot in _PANEL_SLOTS.items():
             if surface.value in entries:
                 if entries[surface.value] is None:
@@ -284,13 +366,13 @@ class DiscordPanels:
                 if not (perms.view_channel and perms.send_messages and perms.read_message_history
                         and (surface != Surface.KANBAN or perms.send_messages_in_threads)):
                     continue
-                view = _layout(self.discord, _PANEL_LAYOUTS[surface]())
+                view = _layout(self.discord, _PANEL_LAYOUTS[surface](lang=lang))
                 entries[surface.value] = None
                 write(state_path, {"scope": provision, "panels": entries})
                 thread = None
                 try:
                     if surface != Surface.KANBAN:
-                        nonce = journal["nonce"] + {Surface.PROJECTS: "p", Surface.EXTENSIONS: "e"}.get(surface, "")
+                        nonce = journal["nonce"] + _NONCE_SUFFIX.get(surface, "")
                         posted = await channel.send(view=view, allowed_mentions=self.mentions, nonce=nonce)
                         destination = channel
                     else:
@@ -416,7 +498,8 @@ class DiscordPanels:
         finally:
             view.stop()
 
-    async def _edit_config(self, interaction):
+    async def _edit_config(self, interaction, lang=EN_DEFAULT):
+        lang = normalize_locale(lang)
         selection = self.config_controls.check(interaction)
         if selection is None:
             return False
@@ -434,11 +517,11 @@ class DiscordPanels:
             if self._prepare(interaction, editor.landing_id) is None or not await self.extra_write_gate(interaction):
                 raise EditRefused(_DENIED)
             await asyncio.to_thread(self.model_settings.apply, editor.revision, operation, option)
-            result = "Saved and verified for this Hermes profile. Open Configuration again to make another change."
+            result = t(lang, "editor.saved")
         except EditRefused as exc:
             result = str(exc)
         except (Exception, SystemExit):
-            result = "The change could not be confirmed. Check Desktop before retrying."
+            result = t(lang, "editor.failed")
         await self.reply_to_deferred(interaction, notice(result))
         return True
 
@@ -457,38 +540,49 @@ class DiscordPanels:
             scope = controls.pilot.scope
             if interaction.guild_id == scope.guild_id and channel.parent_id == scope.forum_id:
                 return
-        reply = notice(_DENIED)
+        # Private interactions answer in the Discord locale of the interaction.
+        lang = normalize_locale(getattr(interaction, "locale", None))
+        # Reserved interactions require a fresh server-side OP check; the payload's
+        # role snapshot is re-verified against Discord before any dispatch.
         try:
-            if custom.startswith(PROJECT_PREFIX):
-                reply = await self.project_controls.handle(interaction, custom)
-            elif custom.startswith(EXTENSION_PREFIX):
-                reply = await self.extension_controls.handle(interaction, custom)
-            elif custom.startswith(EDITOR_PREFIX):
-                if await self._edit_config(interaction):
+            async with asyncio.timeout(1):
+                admitted = await self.current_access(interaction)
+        except (self.discord.HTTPException, OSError, SetupError, sqlite3.Error, TimeoutError):
+            admitted = False
+        reply = notice(t(lang, "notice.panel_unavailable" if not admitted else "notice.denied"))
+        if admitted:
+            try:
+                if custom.startswith(PROJECT_PREFIX):
+                    reply = await self.project_controls.handle(interaction, custom, lang=lang)
+                elif custom.startswith(EXTENSION_PREFIX):
+                    reply = await self.extension_controls.handle(interaction, custom, lang=lang)
+                elif custom.startswith(EDITOR_PREFIX):
+                    if await self._edit_config(interaction, lang):
+                        return
+                elif custom.startswith(TASK_PREFIX) and self.kanban_controls is not None:
+                    # Task-post controls defer and answer privately themselves.
+                    await self.kanban_controls.handle(interaction, custom)
                     return
-            elif custom.startswith(TASK_PREFIX) and self.kanban_controls is not None:
-                # Task-post controls defer and answer privately themselves.
-                await self.kanban_controls.handle(interaction, custom)
-                return
-            else:
-                prepared = self._prepare(interaction)
-                if prepared is not None:
-                    router, raw, observed = prepared
-                    if custom.startswith(f"{PREFIX}config:"):
-                        if (custom == OPEN_CONFIG and router.bindings.get(str(interaction.message.id)).surface == Surface.CONFIG
-                                and data.get("component_type") == 2):
-                            try:
-                                settings = await asyncio.wait_for(asyncio.to_thread(self.model_settings.read), timeout=1.5)
-                                reply = self.config_controls.open(interaction, settings)
-                            except (Exception, SystemExit):
-                                reply = notice("The profile configuration could not be read.")
-                    else:
-                        # Keep disk/SQLite reads off the gateway loop and leave time for the 3s ACK.
-                        reply = await asyncio.wait_for(asyncio.to_thread(router.route, raw, observed), timeout=1.5)
-        except ProjectRefused as exc:
-            reply = notice(str(exc))
-        except (SetupError, OSError, TimeoutError, ImportError, sqlite3.Error):
-            reply = notice("The panel is temporarily unavailable.")
+                else:
+                    prepared = self._prepare(interaction)
+                    if prepared is not None:
+                        router, raw, observed = prepared
+                        if custom.startswith(f"{PREFIX}config:"):
+                            if (custom == OPEN_CONFIG and router.bindings.get(str(interaction.message.id)).surface == Surface.CONFIG
+                                    and data.get("component_type") == 2):
+                                try:
+                                    settings = await asyncio.wait_for(asyncio.to_thread(self.model_settings.read), timeout=1.5)
+                                    reply = self.config_controls.open(interaction, settings, lang=lang)
+                                except (Exception, SystemExit):
+                                    reply = notice(t(lang, "notice.config_unreadable"))
+                        else:
+                            # Keep disk/SQLite reads off the gateway loop and leave time for the 3s ACK.
+                            reply = await asyncio.wait_for(asyncio.to_thread(router.route, raw, observed, lang=lang),
+                                                     timeout=1.5)
+            except ProjectRefused as exc:
+                reply = notice(str(exc))
+            except (SetupError, OSError, TimeoutError, ImportError, sqlite3.Error):
+                reply = notice(t(lang, "notice.unavailable"))
         if reply is not None and reply["type"] == 4:
             view = _layout(self.discord, reply["data"])
             try:
