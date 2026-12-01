@@ -13,8 +13,9 @@ class SetupError(Exception):
 
 
 class CallError(SetupError):
-    def __init__(self, method: str, resource: str, status: int | None = None):
+    def __init__(self, method: str, resource: str, status: int | None = None, *, code: int | None = None):
         self.status = status
+        self.code = code
         details = {
             401: "bot token rejected",
             403: "bot lacks access or permission",
@@ -49,22 +50,42 @@ class DiscordAPI:
         self._connection = connection
 
     def request(self, method: str, path: str, payload: dict | None = None) -> Any:
+        return self._request(method, path, json.dumps(payload) if payload is not None else None,
+                             "application/json", session=False)
+
+    def session_request(self, method: str, path: str, body: bytes | None, content_type: str) -> Any:
+        """Single attempt, including multipart projection and targeted readback."""
+        return self._request(method, path, body, content_type, session=True)
+
+    def _request(self, method: str, path: str, body: str | bytes | None, content_type: str, *, session: bool):
         headers = {
             "Authorization": f"Bot {self._token}",
             "User-Agent": "DiscordBot (https://github.com/Ograynes/DiscordHermesManager, 0.1.0)",
             "Accept": "application/json",
         }
-        if payload is not None:
-            headers["Content-Type"] = "application/json"
-            headers["X-Audit-Log-Reason"] = "DiscordHermesManager%20bootstrap"
+        if body is not None:
+            headers["Content-Type"] = content_type
+            if not session:
+                headers["X-Audit-Log-Reason"] = "DiscordHermesManager%20bootstrap"
         # No proxy environment, redirects, or transport retries. The injected
         # factory is for loopback tests; the CLI cannot redirect the credential.
         conn = self._connection("discord.com", 443, timeout=10)
         try:
-            conn.request(method, "/api/v10" + path, json.dumps(payload) if payload is not None else None, headers)
+            conn.request(method, "/api/v10" + path, body, headers)
             response = conn.getresponse()
+            if session and response.status == 204 and method == 'DELETE':
+                return None
             if response.status not in {200, 201}:
-                raise CallError(method, path, response.status)
+                code = None
+                if session and method == 'GET' and response.status == 404:
+                    error = response.read(4097)
+                    try:
+                        parsed = json.loads(error) if len(error) <= 4096 else None
+                        if isinstance(parsed, dict) and type(parsed.get('code')) is int:
+                            code = parsed['code']
+                    except ValueError:
+                        pass
+                raise CallError(method, path, response.status, code=code)
             limit = 4 * 1024 * 1024
             body = response.read(limit + 1)
             if len(body) > limit:
