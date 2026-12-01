@@ -379,6 +379,10 @@ class DiscordPanels:
                 and self._managed_channel(channel, guild, provision, journal, "config_channel")
                 and channel.permissions_for(member).view_channel)
 
+    async def extra_write_gate(self, interaction) -> bool:
+        """Optional transport-specific freshness check before a landing edit."""
+        return True
+
     async def check_project_rollout(self, raw, interaction):
         """Data-vs-rollout status for a saved project. Never raises and never blocks
         the data-layer save: rollout is only claimed when the native provisioner's
@@ -427,7 +431,7 @@ class DiscordPanels:
             log.warning("DiscordHermesManager could not acknowledge a configuration edit")
             return True
         try:
-            if self._prepare(interaction, editor.landing_id) is None:
+            if self._prepare(interaction, editor.landing_id) is None or not await self.extra_write_gate(interaction):
                 raise EditRefused(_DENIED)
             await asyncio.to_thread(self.model_settings.apply, editor.revision, operation, option)
             result = "Saved and verified for this Hermes profile. Open Configuration again to make another change."

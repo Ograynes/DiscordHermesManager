@@ -1,6 +1,6 @@
 # DiscordHermesManager
 
-DiscordHermesManager est un plugin auto-hébergé pour administrer un profil Hermes depuis Discord. Le bootstrap vérifie le serveur et crée les ressources privées. Les panneaux nécessitent une passerelle Discord Hermes configurée séparément.
+DiscordHermesManager est un plugin auto-hébergé pour administrer un profil Hermes depuis Discord. Le bootstrap vérifie le serveur et crée les ressources privées. Le parcours stable documenté utilise la passerelle Discord Hermes ; le bot autonome en développement peut monter les panneaux sans démarrer cette passerelle.
 
 ## Installer le plugin
 

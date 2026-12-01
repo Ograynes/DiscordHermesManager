@@ -16,6 +16,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
+from typing import Any, cast
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -367,6 +368,59 @@ class RuntimeFixture(unittest.IsolatedAsyncioTestCase):
     def receipts(self):
         path = self.directory / TASK_STATE
         return json.loads(path.read_text())["tasks"] if path.exists() else {}
+
+
+class StandalonePanelsTests(RuntimeFixture):
+    def policy(self, role):
+        dump(self.directory / "gateway-policy.json", {"schema_version": 1, "scope": self.scope,
+             "op_role_id": str(role), "revision": "fixture", "ordinary_messages_requested": False})
+
+    async def test_real_gateway_mounts_reconciles_and_restarts_without_native_adapter(self):
+        import discord
+        from plugins.platforms.discord import adapter as native
+        from dhm_install.discord import ConnectionFactory, DiscordAPI as StandaloneAPI
+        from dhm_install.standalone import Deployment, Gateway
+
+        self.guild.me.guild_permissions = discord.Permissions(manage_threads=True)
+        self.bind_tasks(manage_tasks=True)
+        self.make_task()
+        api = StandaloneAPI("fixture-not-a-real-discord-token", connection=cast(ConnectionFactory, self.rest.connect))
+        service = Deployment(api, self.directory, str(GUILD))
+        self.enterContext(patch.object(Gateway, "user", NS(id=BOT)))
+        self.enterContext(patch.object(Gateway, "application_id", APP))
+        self.enterContext(patch.object(Gateway, "get_guild", return_value=self.guild))
+        self.enterContext(patch.object(Gateway, "fetch_guild", new=AsyncMock(return_value=self.guild)))
+
+        def client():
+            gateway = Gateway(service, panels_home=self.home)
+            self.addAsyncCleanup(gateway.close)
+            self.assertFalse(gateway.intents.message_content)
+            return gateway
+
+        with patch.object(native.DiscordAdapter, "connect", new=AsyncMock(side_effect=AssertionError("second bot"))) as adapter:
+            first = client()
+            self.policy(999)
+            await first.on_ready()
+            self.config.send.assert_not_awaited()
+            self.policy(ROLE)
+            await first.on_ready()
+            self.assertEqual(self.config.send.await_count, 3)
+            self.forum.create_thread.assert_awaited_once()
+            self.assertEqual(len(self.receipts()), 1)
+            click = self.build_event("dhm:v1:projects:list", self.projects_message, locale=discord.Locale.french)
+            await first.on_interaction(cast(Any, click))
+            self.assertTrue(click.response.send_message.call_args.kwargs["ephemeral"])
+            self.assertIn("project", rendered(click.response.send_message.call_args.kwargs).lower())
+            self.guild.fetch_member = AsyncMock(side_effect=lambda uid: self.make_member(uid, has_role=False))
+            click = self.build_event("dhm:v1:projects:list", self.projects_message, locale=discord.Locale.french)
+            await first.on_interaction(cast(Any, click))
+            self.assertIn("OP non vérifié", click.response.send_message.call_args.args[0])
+            await first.close()
+            await client().on_ready()
+            self.assertEqual(self.config.send.await_count, 3)
+            self.forum.create_thread.assert_awaited_once()
+            self.assertEqual(len(self.receipts()), 1)
+            adapter.assert_not_awaited()
 
 
 class NativeRuntimeTests(RuntimeFixture):

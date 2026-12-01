@@ -14,7 +14,8 @@ import discord
 from discord import app_commands
 
 from .discord import DiscordAPI, SetupError, snowflake
-from .native_reply import ReplyEngine, load as load_reply_engine
+from .native_reply import ReplyEngine, load as load_reply_engine, require_private_home
+from .panel_host import load_panels
 from .provision import setup
 from .review_gateway import ReviewGateway
 from .state import read, write
@@ -232,13 +233,16 @@ class DeployView(discord.ui.View):
 
 class Gateway(discord.Client):
     def __init__(self, service: Deployment, *, review_channel_id: str | None = None,
-                 reply_engine: ReplyEngine | None = None):
+                 reply_engine: ReplyEngine | None = None, panels_home: Path | None = None):
         intents = discord.Intents.none()
+        intents.guilds = review_channel_id is not None or panels_home is not None
         if review_channel_id is not None:
-            intents.guilds = intents.guild_messages = intents.message_content = True
+            intents.guild_messages = intents.message_content = True
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
         self.service = service
         self.review = ReviewGateway(self, service, review_channel_id, reply_engine=reply_engine) if review_channel_id else None
+        self.panels = load_panels(self, service, panels_home) if panels_home is not None else None
+        self._panel_poll: asyncio.Task | None = None
         self.target = discord.Object(id=int(service.guild_id))
         self.tree = app_commands.CommandTree(self)
 
@@ -316,6 +320,31 @@ class Gateway(discord.Client):
     async def on_interaction(self, interaction: discord.Interaction):
         if self.review:
             await self.review.decide(interaction)
+        if self.panels:
+            await self.panels.on_interaction(interaction)
+
+    async def on_ready(self):
+        if self.panels:
+            await self.panels.mount()
+            await self.panels.sync_on_ready()
+            if self._panel_poll is None or self._panel_poll.done():
+                self._panel_poll = asyncio.create_task(self.panels.poll_kanban(), name="dhm-standalone-kanban")
+
+    async def on_resumed(self):
+        if self.panels:
+            await self.panels.sync_on_ready()
+
+    async def on_disconnect(self):
+        if self.panels:
+            await self.panels.sync_offline()
+
+    async def close(self):
+        await self.on_disconnect()
+        if self._panel_poll is not None:
+            self._panel_poll.cancel()
+            await asyncio.gather(self._panel_poll, return_exceptions=True)
+            self._panel_poll = None
+        await super().close()
 
 
 class DeployTranslations(app_commands.Translator):
@@ -337,6 +366,7 @@ def main():
     parser.add_argument("--state-dir", type=Path, required=True)
     parser.add_argument("--review-channel-id", help="Opt in to the private review queue")
     parser.add_argument("--reply-profile", type=Path, help="Opt in to native local text replies; path must equal HERMES_HOME")
+    parser.add_argument("--panels-profile", type=Path, help="Opt in to native panels on this bot; path must equal HERMES_HOME")
     args = parser.parse_args()
     if args.reply_profile is not None and args.review_channel_id is None:
         parser.error("--reply-profile requires --review-channel-id")
@@ -349,7 +379,10 @@ def main():
                 (args.state_dir.stat().st_uid != os.getuid() or args.state_dir.stat().st_mode & 0o077)):
             raise SetupError("Use a private state directory owned by the service account")
         engine = load_reply_engine(args.reply_profile) if args.reply_profile is not None else None
-        Gateway(service, review_channel_id=args.review_channel_id, reply_engine=engine).run(token)
+        if args.panels_profile is not None:
+            require_private_home(args.panels_profile)
+        Gateway(service, review_channel_id=args.review_channel_id, reply_engine=engine,
+                panels_home=args.panels_profile).run(token)
     except (SetupError, OSError, discord.DiscordException):
         parser.exit(1, "Discord gateway startup failed. Check bot credentials, guild and state directory.\n")
 

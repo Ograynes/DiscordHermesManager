@@ -116,7 +116,7 @@ class ProjectControls:
             log.warning("DiscordHermesManager could not acknowledge project creation")
             return None
         try:
-            if rt._prepare(interaction, surface=Surface.PROJECTS) is None:
+            if rt._prepare(interaction, surface=Surface.PROJECTS) is None or not await rt.extra_write_gate(interaction):
                 raise ProjectRefused("The role or panel scope changed. Open Create project again.")
             # Do not timeout an acknowledged worker-thread mutation.
             project_id, created = await asyncio.to_thread(

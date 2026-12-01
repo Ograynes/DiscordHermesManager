@@ -16,14 +16,18 @@ class ReplyEngine(Protocol):
     async def __call__(self, content: str, *, before_attempt: Guard) -> str: ...
 
 
-def load(home: Path) -> ReplyEngine:
+def require_private_home(home: Path) -> None:
     """Use only the explicitly selected, owner-private native profile."""
     configured = os.environ.get("HERMES_HOME")
     if (os.name != "posix" or os.getuid() == 0 or os.geteuid() != os.getuid()
             or not home.is_absolute() or home.resolve() != home or not configured
             or Path(configured) != home or not home.is_dir()
             or home.stat().st_uid != os.getuid() or home.stat().st_mode & 0o077):
-        raise SetupError("Native replies require an explicit private HERMES_HOME under a non-root service account")
+        raise SetupError("Native features require an explicit private HERMES_HOME under a non-root service account")
+
+
+def load(home: Path) -> ReplyEngine:
+    require_private_home(home)
     return native_loopback(home)
 
 

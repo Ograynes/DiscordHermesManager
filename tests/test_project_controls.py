@@ -96,6 +96,9 @@ class FakeRuntime:
     def _prepare(self, interaction, **kwargs):
         return (NS(), {}, NS()) if self.authorized else None
 
+    async def extra_write_gate(self, interaction):
+        return self.authorized
+
     async def check_project_rollout(self, raw, interaction):
         if not isinstance(raw, dict) or raw.get("enabled") is not True:
             return "Data only: no Discord forum rollout is enabled on this gateway."
