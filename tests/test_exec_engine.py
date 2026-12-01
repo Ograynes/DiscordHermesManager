@@ -179,3 +179,4 @@ class NativeExecEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(chat), 1)
         self.assertEqual(chat[0]["messages"][-1], {"role": "user", "content": "bonjour"})
         self.assertFalse(chat[0].get("tools"))
+        self.assertEqual(chat[0].get("model"), "fixture")

@@ -80,7 +80,38 @@ if (not isinstance(max_iterations, int) or not 1 <= max_iterations <= 100
 
 from run_agent import AIAgent
 
+def _profile_route():
+    """Resolve the service profile's configured default route, the way the Hermes
+    CLI/gateway do before constructing AIAgent: without this the worker sends an
+    empty model to a real provider and the request fails with HTTP 400."""
+    from hermes_cli.config import load_config, split_model_config_default
+    cfg = load_config()
+    model_cfg = cfg.get("model") if isinstance(cfg, dict) else {}
+    model_cfg = model_cfg if isinstance(model_cfg, dict) else {}
+    model, nested_provider = split_model_config_default(model_cfg.get("default") or model_cfg.get("model") or "")
+    provider = str(model_cfg.get("provider") or nested_provider or "").strip()
+    base_url = model_cfg.get("base_url")
+    if model and provider:
+        try:
+            from hermes_cli.model_switch import resolve_startup_model_route
+            route = resolve_startup_model_route(
+                model, explicit_provider="", current_provider=provider,
+                user_providers=cfg.get("providers") if isinstance(cfg, dict) else None,
+                custom_providers=cfg.get("custom_providers") if isinstance(cfg, dict) else None,
+            )
+            if route is not None:
+                return (route.model or model), (route.provider or provider), (route.base_url or base_url)
+        except Exception:
+            pass
+        return model, provider, base_url
+    return model or None, provider or None, base_url
+
+_route_model, _route_provider, _route_base_url = _profile_route()
+
 agent = AIAgent(
+    model=_route_model or "",
+    provider=_route_provider,
+    base_url=_route_base_url if _route_provider == "custom" else None,
     platform="dhm-exec",
     session_id=session_id,
     max_iterations=max_iterations,
