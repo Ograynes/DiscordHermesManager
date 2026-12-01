@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from enum import Enum
 import hashlib
 from pathlib import Path
+import re
 import sqlite3
 
 from .discord import snowflake
@@ -58,6 +59,10 @@ def _digest(text: str) -> bytes:
     return hashlib.sha256(text.encode("utf-8")).digest()
 
 
+def _audience(value: str) -> bool:
+    return re.fullmatch(r"[a-f0-9]{64}", value) is not None
+
+
 class PromptApprovals:
     """Store only identity, exact text digest, expiry and workflow state.
 
@@ -79,6 +84,11 @@ class PromptApprovals:
                 PRIMARY KEY(guild, channel, message),
                 UNIQUE(guild, review_channel, review_message)
             )""")
+            db.execute("BEGIN IMMEDIATE")
+            if not any(row[1] == "audience" for row in db.execute("PRAGMA table_info(prompt_approvals)")):
+                db.execute("ALTER TABLE prompt_approvals ADD COLUMN audience TEXT NOT NULL DEFAULT ''")
+                db.execute("""UPDATE prompt_approvals SET state = 'purged', digest = NULL
+                    WHERE state IN ('pending', 'reply_only', 'execution')""")
 
     @contextmanager
     def _transaction(self):
@@ -86,18 +96,18 @@ class PromptApprovals:
             yield db
 
     def offer(self, source: SourceMessage, text: str, *, review_channel: str,
-              now: int, expires: int, revision: str = "") -> bool:
+              now: int, expires: int, audience: str, revision: str = "") -> bool:
         """Reserve one notification. A replay must not post another card."""
         snowflake(review_channel)
-        if review_channel == source.channel_id or not text.strip() or expires <= now:
+        if review_channel == source.channel_id or not text.strip() or expires <= now or not _audience(audience):
             return False
         with self._transaction() as db:
             db.execute("UPDATE prompt_approvals SET digest = NULL WHERE expires <= ? AND digest IS NOT NULL", (now,))
             return db.execute("""INSERT INTO prompt_approvals
-                (guild, channel, message, author, digest, expires, review_channel, revision, state)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+                (guild, channel, message, author, digest, expires, review_channel, revision, audience, state)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
                 ON CONFLICT(guild, channel, message) DO NOTHING""",
-                (*source.key, _digest(text), expires, review_channel, revision)).rowcount == 1
+                (*source.key, _digest(text), expires, review_channel, revision, audience)).rowcount == 1
 
     def bind(self, source: SourceMessage, review: ReviewMessage, *, now: int) -> bool:
         """Bind the exact bot-authored card after the adapter reads it back."""
@@ -119,21 +129,28 @@ class PromptApprovals:
         return SourceMessage(*row) if row else None
 
     def decide(self, review: ReviewMessage, decision: Decision, *, actor_id: str,
-               current_owner_id: str, now: int, revision: str = "", fetched_text: str | None = None) -> SourceMessage | None:
+               current_owner_id: str, now: int, revision: str = "", fetched_text: str | None = None,
+               audience: str = "") -> SourceMessage | None:
         """Only the current guild owner can decide one exact card once."""
         if snowflake(actor_id) != snowflake(current_owner_id):
             return None
-        if revision and decision is not Decision.REJECT and fetched_text is None:
+        if decision is not Decision.REJECT and (fetched_text is None or not _audience(audience)):
             return None
         digest = _digest(fetched_text) if fetched_text is not None else None
         with self._transaction() as db:
+            if decision is not Decision.REJECT:
+                db.execute("""UPDATE prompt_approvals SET state = 'purged', digest = NULL
+                    WHERE guild = ? AND review_channel = ? AND review_message = ?
+                    AND state = 'pending' AND revision = ? AND audience <> ?""", (*review.key, revision, audience))
             row = db.execute("""UPDATE prompt_approvals SET state = ?,
                     digest = CASE WHEN ? = 'rejected' THEN NULL ELSE digest END
                 WHERE guild = ? AND review_channel = ? AND review_message = ?
                 AND expires > ? AND state = 'pending' AND revision = ?
                 AND (? IS NULL OR digest = ?)
+                AND (? = 'rejected' OR audience = ?)
                 RETURNING guild, channel, message, author""",
-                (decision.value, decision.value, *review.key, now, revision, digest, digest)).fetchone()
+                (decision.value, decision.value, *review.key, now, revision, digest, digest,
+                 decision.value, audience)).fetchone()
         return SourceMessage(*row) if row else None
 
     def purge(self, guild_id: str, *, actor_id: str, current_owner_id: str,
@@ -161,15 +178,21 @@ class PromptApprovals:
                 AND state IN ('pending','reply_only','execution')""",
                 ((guild_id, channel_id, snowflake(message_id)) for message_id in message_ids))
 
-    def claim(self, source: SourceMessage, fetched_text: str, *, now: int, revision: str = "") -> Grant | None:
+    def claim(self, source: SourceMessage, fetched_text: str, *, now: int, audience: str,
+              revision: str = "", expected: Grant | None = None) -> Grant | None:
         """Consume one approval and return its exact grant for dispatch."""
+        if not _audience(audience):
+            return None
         with self._transaction() as db:
             row = db.execute("""UPDATE prompt_approvals SET state =
                     CASE state WHEN 'reply_only' THEN 'claimed_reply' ELSE 'claimed_execution' END
                 WHERE guild = ? AND channel = ? AND message = ? AND author = ?
-                AND digest = ? AND expires > ? AND revision = ? AND state IN ('reply_only','execution')
+                AND digest = ? AND expires > ? AND revision = ? AND audience = ?
+                AND state IN ('reply_only','execution')
+                AND (? IS NULL OR state = ?)
                 RETURNING state""",
-                (*source.key, _digest(fetched_text), now, revision)).fetchone()
+                (*source.key, _digest(fetched_text), now, revision, audience,
+                 expected.value if expected else None, expected.value if expected else None)).fetchone()
         if row is None:
             return None
         return Grant.REPLY_ONLY if row[0] == "claimed_reply" else Grant.EXECUTION

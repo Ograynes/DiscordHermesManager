@@ -10,6 +10,7 @@ import discord
 
 from .discord import SetupError, snowflake
 from .prompt_approvals import Decision, PromptApprovals, ReviewMessage, SourceMessage
+from .review_audience import observe
 
 PREFIX = "dhm-review:v1:"
 TTL = 15 * 60
@@ -22,6 +23,11 @@ LABELS = {
 VIEW_CHANNEL = 1 << 10
 
 
+
+class SourceChanged(SetupError):
+    """Positive Discord evidence that the binding is no longer valid."""
+
+
 class ReviewGateway:
     def __init__(self, client, deployment, review_id: str):
         self.client = client
@@ -29,6 +35,7 @@ class ReviewGateway:
         self.review_id = snowflake(review_id)
         self.queue = PromptApprovals(deployment.directory / "prompt-approvals.sqlite")
         self._lock = deployment.policy_lock
+        self._audience_slots = asyncio.Semaphore(2)
 
     async def current_owner(self, interaction):
         guild_id = int(self.deployment.guild_id)
@@ -86,6 +93,20 @@ class ReviewGateway:
             return None
         return self.client.get_partial_messageable(int(self.review_id), guild_id=int(self.deployment.guild_id))
 
+    async def audience(self, source: SourceMessage, policy: dict) -> str:
+        scope = policy["scope"]
+        async with asyncio.timeout(3):
+            await self._audience_slots.acquire()
+        try:
+            return await asyncio.to_thread(
+                observe, self.deployment.api, guild=source.guild_id, owner=scope["guild_owner_id"],
+                bot=scope["bot_id"], source=source.channel_id, review=self.review_id, author=source.author_id,
+                op=policy["op_role_id"], category=None if policy.get("entire_guild") is True else snowflake(scope.get("category_id")),
+                excluded=frozenset(snowflake(scope.get(key)) for key in ("config_channel_id", "kanban_forum_id")),
+            )
+        finally:
+            self._audience_slots.release()
+
     def eligible(self, message, policy, *, member=None, guild=None, parent=None):
         guild = guild if guild is not None else message.guild
         user = self.client.user
@@ -120,14 +141,18 @@ class ReviewGateway:
                 policy = await asyncio.to_thread(self.deployment.current)
                 if not self.eligible(message, policy):
                     return
+            source = SourceMessage(str(message.guild.id), str(message.channel.id), str(message.id), str(message.author.id))
+            audience = await self.audience(source, policy)
+            async with self._lock:
+                if policy != await asyncio.to_thread(self.deployment.current):
+                    return
                 review = await self.verified_review()
                 if review is None:
                     return
-                source = SourceMessage(str(message.guild.id), str(message.channel.id), str(message.id), str(message.author.id))
                 now = int(time.time())
                 reserved = await asyncio.to_thread(self.queue.offer, source, message.content,
                                                    review_channel=self.review_id, now=now, expires=now + TTL,
-                                                   revision=policy["revision"])
+                                                   revision=policy["revision"], audience=audience)
                 if not reserved:
                     return
                 view = discord.ui.View(timeout=None)
@@ -162,50 +187,63 @@ class ReviewGateway:
         await interaction.response.defer(ephemeral=True, thinking=True)
         outcome = ("Demande indisponible ou accès refusé." if fr else "Request unavailable or access denied.")
         try:
-            async with self._lock:
-                message = interaction.message
-                bot = self.client.user
-                if (interaction.guild_id == int(self.deployment.guild_id) and interaction.channel_id == int(self.review_id)
-                        and message is not None and bot is not None and message.author.id == bot.id):
-                    policy = await asyncio.to_thread(self.deployment.current)
-                    if (policy and policy.get("revision") and policy.get("ordinary_messages_requested") is True
-                            and await self.verified_review()):
-                        guild = await self.client.fetch_guild(interaction.guild_id)
-                        if (policy.get("scope", {}).get("guild_owner_id") != str(guild.owner_id)
-                                or interaction.user.id != guild.owner_id):
-                            raise SetupError("Deployment owner changed")
-                        review = ReviewMessage(self.deployment.guild_id, self.review_id, str(message.id))
-                        choice = Decision(custom[len(PREFIX):])
-                        fetched_text = None
-                        if choice is not Decision.REJECT:
-                            original = await asyncio.to_thread(self.queue.source_for, review,
-                                                               now=int(time.time()), revision=policy["revision"])
-                            if original is None:
-                                raise SetupError("Review expired or no longer pending")
-                            channel = await self.client.fetch_channel(int(original.channel_id))
-                            fetched = await channel.fetch_message(int(original.message_id))
-                            if SourceMessage(str(fetched.guild.id) if fetched.guild else "", str(fetched.channel.id),
-                                             str(fetched.id), str(fetched.author.id)) != original:
-                                raise SetupError("Source identity changed")
-                            member = await guild.fetch_member(int(original.author_id))
-                            parent = channel
-                            if isinstance(channel, discord.Thread):
-                                parent = await self.client.fetch_channel(channel.parent_id)
-                            if not self.eligible(fetched, policy, member=member, guild=guild, parent=parent):
-                                raise SetupError("Source no longer matches policy")
-                            fetched_text = fetched.content
-                        source = await asyncio.to_thread(self.queue.decide, review, choice,
-                                                         actor_id=str(interaction.user.id), current_owner_id=str(guild.owner_id),
-                                                         now=int(time.time()), revision=policy["revision"], fetched_text=fetched_text)
-                        if source is not None:
-                            if choice is Decision.REJECT:
-                                outcome = "Demande refusée." if fr else "Request rejected."
-                            else:
-                                outcome = ("Accord enregistré. Aucun envoi à Hermes : moteur non connecté." if fr else
-                                           "Approval saved. Nothing was sent: the Hermes engine is not connected.")
+            if await self.record(interaction, Decision(custom[len(PREFIX):])):
+                if custom == PREFIX + Decision.REJECT.value:
+                    outcome = "Demande refusée." if fr else "Request rejected."
+                else:
+                    outcome = ("Accord enregistré. Aucun envoi à Hermes : moteur non connecté." if fr else
+                               "Approval saved. Nothing was sent: the Hermes engine is not connected.")
         except (discord.HTTPException, SetupError, OSError, sqlite3.Error, ValueError, TypeError):
             pass
         await interaction.edit_original_response(content=outcome, allowed_mentions=NO_MENTIONS)
+
+
+    async def original(self, source: SourceMessage, policy: dict, guild):
+        channel = await self.client.fetch_channel(int(source.channel_id))
+        fetched = await channel.fetch_message(int(source.message_id))
+        if (fetched.guild is None or SourceMessage(str(fetched.guild.id), str(fetched.channel.id),
+                str(fetched.id), str(fetched.author.id)) != source):
+            raise SourceChanged("Source identity changed")
+        member = await guild.fetch_member(int(source.author_id))
+        parent = await self.client.fetch_channel(channel.parent_id) if isinstance(channel, discord.Thread) else channel
+        if not self.eligible(fetched, policy, member=member, guild=guild, parent=parent):
+            raise SourceChanged("Source no longer matches policy")
+        return fetched
+
+    async def record(self, interaction, choice: Decision):
+        message, bot = interaction.message, self.client.user
+        if (interaction.guild_id != int(self.deployment.guild_id) or interaction.channel_id != int(self.review_id)
+                or message is None or bot is None or message.author.id != bot.id):
+            return None
+        guild = await self.current_owner(interaction)
+        policy = await asyncio.to_thread(self.deployment.current)
+        if (not policy or not policy.get("revision") or policy.get("ordinary_messages_requested") is not True
+                or policy.get("scope", {}).get("guild_owner_id") != str(guild.owner_id)):
+            return None
+        review = ReviewMessage(self.deployment.guild_id, self.review_id, str(message.id))
+        source = await asyncio.to_thread(self.queue.source_for, review,
+                                         now=int(time.time()), revision=policy["revision"])
+        if source is None:
+            return None
+        audience = ""
+        fetched_text = None
+        try:
+            if not await self.verified_review():
+                raise SourceChanged("Review channel is no longer private")
+            if choice is not Decision.REJECT:
+                fetched = await self.original(source, policy, guild)
+                audience = await self.audience(source, policy)
+                fetched_text = fetched.content
+        except (SourceChanged, discord.NotFound):
+            await self.invalidate(int(source.guild_id), int(source.channel_id), (int(source.message_id),))
+            return None
+        async with self._lock:
+            if policy != await asyncio.to_thread(self.deployment.current):
+                return None
+            return await asyncio.to_thread(self.queue.decide, review, choice,
+                                           actor_id=str(interaction.user.id), current_owner_id=str(guild.owner_id),
+                                           now=int(time.time()), revision=policy["revision"],
+                                           fetched_text=fetched_text, audience=audience)
 
 
 def purge_text(fr, key):

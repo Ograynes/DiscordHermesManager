@@ -28,9 +28,18 @@ class ReviewGatewayTests(unittest.IsolatedAsyncioTestCase):
                          "entire_guild": False}
         self.acl = [{"id": "10", "type": 0, "allow": "0", "deny": "1024"},
                     {"id": "12", "type": 1, "allow": "1024", "deny": "0"}]
+        self.raw_roles = [{"id": "10", "permissions": "1024", "managed": False},
+                          {"id": "15", "permissions": "0", "managed": False},
+                          {"id": "17", "permissions": "8", "managed": False}]
+        self.raw_members = [{"user": {"id": mid}, "roles": []} for mid in ("11", "12", "16")]
+        self.raw_source = {"id": "24", "guild_id": "10", "type": 0, "parent_id": "20", "permission_overwrites": []}
         api = Mock()
-        api.request.side_effect = lambda method, path: {"id": "23", "guild_id": "10", "type": 0,
-                                                         "permission_overwrites": self.acl}
+        api.request.side_effect = lambda method, path: {
+            "/channels/23": {"id": "23", "guild_id": "10", "type": 0, "permission_overwrites": self.acl},
+            "/channels/24": self.raw_source,
+            "/guilds/10": {"id": "10", "owner_id": "11", "roles": self.raw_roles},
+            "/guilds/10/members?limit=1000": self.raw_members,
+        }[path]
         service: Any = NS(directory=directory, guild_id="10", api=api, current=lambda: self.settings,
                           policy_lock=asyncio.Lock())
         self.gateway = Gateway(service, review_channel_id="23")
@@ -80,8 +89,12 @@ class ReviewGatewayTests(unittest.IsolatedAsyncioTestCase):
         replay = self.click(Decision.APPROVE_EXECUTION)
         await self.gateway.on_interaction(replay)
         self.assertIn("refusé", replay.edit_original_response.call_args.kwargs["content"])
-        self.assertIs(self.queue.claim(SourceMessage("10", "24", "50", "16"), self.msg.content,
-                                       now=int(time.time()), revision="first"), Grant.REPLY_ONLY)
+        source = SourceMessage("10", "24", "50", "16")
+        assert self.gateway.review is not None
+        audience = await self.gateway.review.audience(source, self.settings)
+        self.assertIsNone(self.queue.claim(source, self.msg.content, now=int(time.time()), revision="first", audience="wrong"))
+        self.assertIs(self.queue.claim(source, self.msg.content, now=int(time.time()), revision="first",
+                                       audience=audience), Grant.REPLY_ONLY)
 
     async def test_source_edit_and_policy_cycle_block_previous_card(self):
         await self.gateway.on_message(self.msg)
@@ -115,8 +128,10 @@ class ReviewGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.fetch.assert_awaited_once()
         await self.gateway.on_raw_message_edit(discord.RawMessageUpdateEvent(
             cast(Any, {"edited_timestamp": "2026-01-01T00:00:00Z"}), self.msg))
-        self.assertIsNone(self.queue.claim(SourceMessage("10", "24", "50", "16"), self.msg.content,
-                                           now=int(time.time()), revision="first"))
+        source = SourceMessage("10", "24", "50", "16")
+        assert self.gateway.review is not None
+        audience = await self.gateway.review.audience(source, self.settings)
+        self.assertIsNone(self.queue.claim(source, self.msg.content, now=int(time.time()), revision="first", audience=audience))
 
     async def test_bulk_delete_invalidates_only_matching_sources_and_blocks_redelivery(self):
         await self.gateway.on_message(self.msg)
@@ -149,7 +164,7 @@ class ReviewGatewayTests(unittest.IsolatedAsyncioTestCase):
         other = SourceMessage("10", "24", "51", "99")
         now = int(time.time())
         self.assertTrue(self.queue.offer(other, "synthetic", review_channel="23", now=now, expires=now + 60,
-                                         revision="first"))
+                                         revision="first", audience="a" * 64))
         self.assertIsNone(await self.purge_preview(actor=16))
         self.assertIsNone(await self.purge_preview(" 16"))
         cancelled = await self.purge_preview("16")
@@ -190,6 +205,10 @@ class ReviewGatewayTests(unittest.IsolatedAsyncioTestCase):
         click = self.click(Decision.APPROVE_EXECUTION)
         await self.gateway.on_interaction(click)
         self.assertIn("refusé", click.edit_original_response.call_args.kwargs["content"])
+        self.acl.pop()
+        restored = self.click(Decision.APPROVE_REPLY)
+        await self.gateway.on_interaction(restored)
+        self.assertIn("refusé", restored.edit_original_response.call_args.kwargs["content"])
 
     async def test_opt_out_and_out_of_scope_and_op_never_create_requests(self):
         self.settings["ordinary_messages_requested"] = False
@@ -199,5 +218,32 @@ class ReviewGatewayTests(unittest.IsolatedAsyncioTestCase):
         await self.gateway.on_message(self.msg)
         self.msg.channel.category_id = 20
         self.msg.author.roles = [self.op]
+        await self.gateway.on_message(self.msg)
+        self.review_channel.send.assert_not_awaited()
+
+    async def test_fresh_administrator_join_invalidates_card_even_if_one_leaves_later(self):
+        await self.gateway.on_message(self.msg)
+        self.raw_members.append({"user": {"id": "90"}, "roles": ["17"]})
+        click = self.click(Decision.APPROVE_REPLY)
+        await self.gateway.on_interaction(click)
+        self.assertIn("refusé", click.edit_original_response.call_args.kwargs["content"])
+        self.raw_members.pop()
+        another = self.click(Decision.APPROVE_REPLY)
+        await self.gateway.on_interaction(another)
+        self.assertIn("refusé", another.edit_original_response.call_args.kwargs["content"])
+
+    async def test_fresh_source_visibility_change_is_not_accepted(self):
+        await self.gateway.on_message(self.msg)
+        self.raw_members.append({"user": {"id": "90"}, "roles": []})
+        click = self.click(Decision.APPROVE_EXECUTION)
+        await self.gateway.on_interaction(click)
+        self.assertIn("refusé", click.edit_original_response.call_args.kwargs["content"])
+
+    async def test_partial_roster_or_private_thread_produces_no_card(self):
+        members = self.raw_members[:]
+        self.raw_members.extend([members[0]] * 1000)
+        await self.gateway.on_message(self.msg)
+        self.raw_members[:] = members
+        self.raw_source["type"] = 12
         await self.gateway.on_message(self.msg)
         self.review_channel.send.assert_not_awaited()
