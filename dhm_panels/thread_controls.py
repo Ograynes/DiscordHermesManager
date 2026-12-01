@@ -14,6 +14,7 @@ import secrets
 
 from ..dhm_install.provision import CHANNEL_ACCESS, VIEW_CHANNEL
 from .components import PREFIX, Action, EventKind, EventResult, PublicEvent, notice, thread_panel
+from .i18n import EN as EN_DEFAULT, normalize_locale, t
 from .modes import Block, PlanInput, PolicyError, RunPolicy, Scope, ThreadStore, snowflake
 from .objective import GOAL_PREFIX, PLAN_INSTRUCTION, ObjectiveLedger, Operation, PlanEvidence
 from .objective_documents import DocumentChanged, DocumentOperation, DocumentRequest, ProjectDocuments
@@ -21,7 +22,6 @@ from .routes import Binding, PanelRouter, Surface
 
 log = logging.getLogger(__name__)
 THREAD_STATE = "thread-panels.db"
-_DENIED = "These thread controls are unavailable or your access has changed."
 _MAX_ACTIVITY = 20
 # Closed projection of canonical admission outcomes; no payloads, prompts, or IDs cross over.
 _OUTCOME_RESULT = {"completed": EventResult.SUCCEEDED, "failed": EventResult.FAILED,
@@ -262,12 +262,14 @@ class ThreadControls:
                 and str(message.author.id) == bot_id and message.flags.components_v2
                 and message.webhook_id is None)
 
-    async def publish(self, scope, sid, thread):
+    async def publish(self, scope, sid, thread, *, lang: str = EN_DEFAULT):
         reserve, _ = await asyncio.to_thread(self.store.mount, scope, sid, reserve=True)
         if not reserve:
             return
+        lang = normalize_locale(lang)
         state = await asyncio.to_thread(self.store.read, scope)
-        view = self.layout(self.runtime.discord, thread_panel(state, self.objective_granted(scope), restricted_text=True))
+        view = self.layout(self.runtime.discord, thread_panel(state, self.objective_granted(scope),
+                                                             restricted_text=True, lang=lang))
         try:
             # discord.py supplies enforce_nonce; never retry an unconfirmed intent ourselves.
             posted = await thread.send(view=view, allowed_mentions=self.runtime.mentions, nonce=secrets.token_hex(12))
@@ -279,8 +281,9 @@ class ThreadControls:
         finally:
             view.stop()
 
-    async def prepare(self, sid, thread_id, user_id):
+    async def prepare(self, sid, thread_id, user_id, *, lang: str = EN_DEFAULT):
         """Called only after a native receipt claim; None is fail-closed, never generic chat."""
+        lang = normalize_locale(lang)
         async with self.lanes[thread_id % len(self.lanes)]:
             async with asyncio.timeout(10):
                 target = await self.fresh(thread_id, user_id, write=True)
@@ -290,7 +293,7 @@ class ThreadControls:
             await asyncio.to_thread(self.objectives.recover, scope, granted=self.objective_granted(scope))
             try:
                 async with asyncio.timeout(10):
-                    await self.publish(scope, sid, thread)
+                    await self.publish(scope, sid, thread, lang=lang)
             except (TimeoutError, OSError, ValueError, self.runtime.discord.HTTPException):
                 log.warning("DiscordHermesManager: project panel publish could not be confirmed")
             return (await asyncio.to_thread(self.store.read, scope)).mode.value
@@ -303,13 +306,14 @@ class ThreadControls:
         except Exception:  # Instrumentation cannot change the outcome of the canonical text turn.
             log.warning("DiscordHermesManager: could not record restricted text activity")
 
-    async def plan(self, thread_id, user_id, question, snapshots=()):
+    async def plan(self, thread_id, user_id, question, snapshots=(), *, lang: str = EN_DEFAULT):
         """Plan mode only: bounded restricted-text inference with a redacted event trail."""
+        lang = normalize_locale(lang)
         async with self.lanes[thread_id % len(self.lanes)]:
             async with asyncio.timeout(10):
                 target = await self.fresh(thread_id, user_id, write=False)
             if target is None:
-                raise PolicyError(_DENIED)
+                raise PolicyError(t(lang, "notice.thread_denied"))
             scope, _, _, roles = target
             policy = RunPolicy(self.store, StaticGrants(roles), self.planner,
                                guild_id=scope.guild_id, role_id=self.install[0]["admin_role_id"])
@@ -365,8 +369,9 @@ class ThreadControls:
                 or not snowflake(str(interaction.channel_id)) or not snowflake(str(interaction.user.id))
                 or interaction.message is None or interaction.user.bot or interaction.response.is_done()):
             return
+        lang = normalize_locale(getattr(interaction, "locale", None))
         if custom.startswith(f"{PREFIX}{Action.START.value}:"):
-            await self._open_objective(interaction, custom)
+            await self._open_objective(interaction, custom, lang=lang)
             return
         try:
             await interaction.response.defer(ephemeral=True, thinking=True)
@@ -376,7 +381,7 @@ class ThreadControls:
         canonical = None
         try:
             async with self.lanes[interaction.channel_id % len(self.lanes)]:
-                reply, target = await self._route_interaction(interaction, custom)
+                reply, target = await self._route_interaction(interaction, custom, lang=lang)
                 if target is not None and reply["type"] == 7:
                     scope, sid, canonical = target
                     if custom.startswith((f"{PREFIX}{Action.SUBMIT.value}:", f"{PREFIX}{Action.RESUME.value}:")):
@@ -386,16 +391,16 @@ class ThreadControls:
                         if attempt is not None:
                             await asyncio.to_thread(self.objectives.settle, attempt, Block.DENIED)
                             attempt = None
-                        reply = notice("The panel was not updated because access changed. Use Refresh to check its state.")
+                        reply = notice(t(lang, "thread.access_changed"))
                     else:
-                        reply = notice("Thread controls updated.")
+                        reply = notice(t(lang, "thread.updated"))
             if attempt is not None and canonical is not None:
-                reply = await self._run_objective(attempt, canonical)
+                reply = await self._run_objective(attempt, canonical, lang=lang)
         except Exception:
             if attempt is not None:
                 await asyncio.to_thread(self.objectives.settle, attempt, Block.INTERRUPTED)
             log.warning("DiscordHermesManager: project panel operation could not be confirmed")
-            reply = notice("The change or panel update could not be confirmed. Use Refresh before retrying.")
+            reply = notice(t(lang, "thread.unconfirmed"))
         view = self.layout(rt.discord, reply["data"])
         try:
             await interaction.edit_original_response(view=view, allowed_mentions=rt.mentions)
@@ -404,14 +409,15 @@ class ThreadControls:
         finally:
             view.stop()
 
-    async def _open_objective(self, interaction, custom):
+    async def _open_objective(self, interaction, custom, *, lang: str = EN_DEFAULT):
         sdk = self.runtime.discord
+        lang = normalize_locale(lang)
         try:
             # A modal is an initial response and cannot follow a defer.
             async with asyncio.timeout(2.3), self.lanes[interaction.channel_id % len(self.lanes)]:
-                reply, _ = await self._route_interaction(interaction, custom)
+                reply, _ = await self._route_interaction(interaction, custom, lang=lang)
         except Exception:
-            reply = notice("The objective form is unavailable. Use Refresh and try again.")
+            reply = notice(t(lang, "thread.form_unavailable"))
         if reply["type"] == 9:
             data = reply["data"]
             modal = sdk.ui.Modal(title=data["title"], custom_id=data["custom_id"], timeout=300)
@@ -428,7 +434,7 @@ class ThreadControls:
             finally:
                 modal.stop()  # SDK callbacks never dispatch the submit.
         else:
-            view = self.layout(sdk, reply["data"] if reply["type"] == 4 else notice("Refresh the panel first.")["data"])
+            view = self.layout(sdk, reply["data"] if reply["type"] == 4 else notice(t(lang, "thread.refresh_first"))["data"])
             try:
                 await interaction.response.send_message(ephemeral=True, view=view, allowed_mentions=self.runtime.mentions)
             except (sdk.HTTPException, sdk.InteractionResponded):
@@ -436,21 +442,22 @@ class ThreadControls:
             finally:
                 view.stop()
 
-    async def _route_interaction(self, interaction, custom):
+    async def _route_interaction(self, interaction, custom, *, lang: str = EN_DEFAULT):
+        lang = normalize_locale(lang)
         thread_id, user_id = interaction.channel_id, interaction.user.id
         details = custom.startswith(f"{PREFIX}details:")
         async with asyncio.timeout(10):
             target = await self.fresh(thread_id, user_id, write=not details)
             if target is None:
-                return notice(_DENIED), None
+                return notice(t(lang, "notice.thread_denied")), None
             scope, sid, thread, roles = target
             _, message_id = await asyncio.to_thread(self.store.mount, scope, sid)
             if message_id is None or not self.panel_matches(interaction.message, thread,
                                                             self.install[0]["bot_id"], message_id):
-                return notice(_DENIED), None
+                return notice(t(lang, "notice.thread_denied")), None
             canonical = await thread.fetch_message(int(message_id))
             if not self.panel_matches(canonical, thread, self.install[0]["bot_id"], message_id):
-                return notice(_DENIED), None
+                return notice(t(lang, "notice.thread_denied")), None
         role = self.install[0]["admin_role_id"]  # derived only after the fresh member check
         raw = {"id": str(interaction.id), "type": interaction.type.value, "data": interaction.data,
                "guild_id": scope.guild_id, "channel_id": scope.channel_id, "message": {"id": message_id},
@@ -460,10 +467,10 @@ class ThreadControls:
                              role_id=role, views=self, restricted_text=True,
                              objective=(self.objectives, sid) if granted else None)
         if self.authority() is None:
-            return notice(_DENIED), None
+            return notice(t(lang, "notice.thread_denied")), None
         await asyncio.to_thread(self.objectives.recover, scope, granted=granted)
-        reply = await asyncio.to_thread(router.route, raw, scope)
-        return reply or notice(_DENIED), (scope, sid, canonical)
+        reply = await asyncio.to_thread(router.route, raw, scope, lang=lang)
+        return reply or notice(t(lang, "notice.thread_denied")), (scope, sid, canonical)
 
     async def _edit_panel(self, user_id, scope, sid, canonical, payload, *, objective=False):
         view = self.layout(self.runtime.discord, payload)
@@ -502,11 +509,12 @@ class ThreadControls:
                 self.objectives.document_authorized, attempt, operation):
             raise ObjectiveDenied
 
-    async def _run_objective(self, attempt, canonical):
+    async def _run_objective(self, attempt, canonical, *, lang: str = EN_DEFAULT):
+        lang = normalize_locale(lang)
         obj = attempt.objective
         lane = self.lanes[int(attempt.scope.channel_id) % len(self.lanes)]
         if request := DocumentRequest.parse(obj.goal):
-            return await self._run_document(attempt, canonical, lane, request)
+            return await self._run_document(attempt, canonical, lane, request, lang=lang)
         called = False
 
         async def before_attempt():
@@ -527,7 +535,7 @@ class ThreadControls:
                                                   before_attempt=before_attempt, local_primary_only=True)
         except ObjectiveDenied:
             await asyncio.to_thread(self.objectives.settle, attempt, Block.DENIED)
-            return notice("The attempt was stopped because its access or controls changed. Use Refresh.")
+            return notice(t(lang, "thread.attempt_stopped"))
         except Exception:
             result = Block.MODEL_UNAVAILABLE
         else:
@@ -536,9 +544,9 @@ class ThreadControls:
             except (ValueError, RecursionError):
                 result = Block.INVALID_PLAN
         return await self._finish_objective(attempt, canonical, lane, Operation.RECORD_EVIDENCE, result,
-            "Plan draft recorded and verified. Open Details to read it. No plan steps were executed.")
+            t(lang, "thread.plan_saved"), lang=lang)
 
-    async def _run_document(self, attempt, canonical, lane, request):
+    async def _run_document(self, attempt, canonical, lane, request, *, lang: str = EN_DEFAULT):
         def inspect(*, verify, previous=None):
             if (not self.objectives.document_authorized(attempt, request)
                     or not self.objective_granted(attempt.scope) or not self.objectives.current(attempt)):
@@ -558,29 +566,30 @@ class ThreadControls:
             result = await asyncio.to_thread(inspect, verify=True, previous=previous)
         except ObjectiveDenied:
             await asyncio.to_thread(self.objectives.settle, attempt, Block.DENIED)
-            return notice("No evidence was recorded because access or controls changed. Use Refresh.")
+            return notice(t(lang, "thread.no_evidence"))
         except DocumentChanged:
             result = Block.DOCUMENT_MISMATCH
         except (OSError, ValueError):
             result = Block.DOCUMENT_UNAVAILABLE
         return await self._finish_objective(attempt, canonical, lane, request, result,
-            "Document verified. Open Details for the recorded byte count and SHA-256.")
+            t(lang, "thread.document_verified"), lang=lang)
 
-    async def _finish_objective(self, attempt, canonical, lane, operation, result, success):
+    async def _finish_objective(self, attempt, canonical, lane, operation, result, success, *, lang: str = EN_DEFAULT):
+        lang = normalize_locale(lang)
         obj = attempt.objective
         async with lane:
             try:
                 await self._authorize_objective(attempt, canonical, operation)
             except ObjectiveDenied:
                 await asyncio.to_thread(self.objectives.settle, attempt, Block.DENIED)
-                return notice("No evidence was recorded because access or controls changed. Use Refresh.")
+                return notice(t(lang, "thread.no_evidence"))
             state = await asyncio.to_thread(self.objectives.settle, attempt, result)
             if state is None:
-                return notice("This attempt is no longer current. Use Refresh.")
+                return notice(t(lang, "thread.attempt_stale"))
             if not await self._edit_panel(int(obj.owner), attempt.scope, obj.session_id, canonical,
-                                          thread_panel(state, True, restricted_text=True), objective=True):
-                return notice("The panel could not be updated because access changed. Use Refresh.")
+                                          thread_panel(state, True, restricted_text=True, lang=lang), objective=True):
+                return notice(t(lang, "thread.panel_access_changed"))
         assert state.objective is not None
         if block := state.objective.block:
-            return notice(f"Blocked: {block.label}. Use Refresh for status.")
+            return notice(t(lang, "thread.blocked", label=t(lang, "block." + block.name.lower())))
         return notice(success)

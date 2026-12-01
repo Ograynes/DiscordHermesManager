@@ -100,6 +100,12 @@ The exact provisioned role, current canonical thread/session binding and control
 
 Only the owner, with the exact role and current access, can **Pause**, **Resume**, or **Stop**. Pause and Stop prevent an in-flight result from being recorded; a read or request already underway may finish. Resume is a new explicit attempt. There is at most one model request per plan attempt and three attempts per run. Refresh never executes work. A replacement worker does not retry a running reservation: the next authorized check marks it **Blocked**, while a persisted paused run still requires an explicit Resume. Unsupported goals or criteria, unsafe files, digest mismatches, or loss of authorization block the run without claiming completion. No operation can execute a plan, call tools, read history, use a terminal, or write a project report.
 
+## Execution panel and languages
+
+The **Execution** message in `hermes-config` opens a private, read-only projection of the stand-alone bot's real approvals ledger (`prompt-approvals.sqlite` under `--state-dir`): counts per closed workflow state (`pending`, `reply only`, `execution`, `rejected`, `claimed_reply`, `claimed_execution`, `purged`) for the provisioned server. No message IDs, text, digests or author IDs are shown; a missing or unreadable ledger reports unavailable instead of fabricating a projection. On gateways without a review queue the panel reports that no data source is connected.
+
+All panel buttons, options, errors and guides are served in French and English from the `dhm_panels/i18n.py` catalog, which also exposes the `deploy.*` and `review.*` label keys for the other workstreams. Private interactions answer in the Discord locale of the interaction; replies to messages use the message's language unless explicitly asked otherwise. Localized strings never change persisted keys, permissions or routing. After a restart, each recorded panel binding in `panels.json` is reconciled with its real Discord message before anything is republished: an intact panel is never reposted, a missing or diverged one is dropped and republished once.
+
 ## Offline verification
 
 The default offline suite does not require Hermes or discord.py. For the native tests, use an existing Hermes interpreter with discord.py installed, the corresponding Hermes checkout, and an empty disposable home. From the plugin checkout:

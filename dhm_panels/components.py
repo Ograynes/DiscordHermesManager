@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Literal, NotRequired, TypedDict
 
+from .i18n import EN as EN_DEFAULT, normalize_locale, t
 from .modes import Mode, Phase, ThreadState
 
 V2 = 1 << 15
@@ -109,6 +110,7 @@ class Action(str, Enum):
     DETAILS = "details"
     CONFIG = "config"
     KANBAN = "kanban"
+    EXECUTION = "execution"
 
 
 def custom_id(action: Action, revision: int = 0) -> str:
@@ -130,69 +132,89 @@ def notice(text: str) -> MessageCallback:
     return {"type": 4, "data": message(text, private=True)}
 
 
-_MODE_LABELS = {Mode.CHAT: "Chat", Mode.PLAN: "Plan", Mode.OBJECTIVE: "Objectif"}
-_MODE_DESCRIPTIONS = {
-    Mode.CHAT: "Actions limited to current project permissions.",
-    Mode.PLAN: "Text-only planning. No agent tools or project writes.",
-    Mode.OBJECTIVE: "Runs against explicit criteria, using only permitted actions.",
-}
+_MODE_KEY = {Mode.CHAT: "chat", Mode.PLAN: "plan", Mode.OBJECTIVE: "objective"}
 
 
-def thread_panel(state: ThreadState, objective_available: bool, *, restricted_text: bool = False) -> Message:
+def _mode_label(lang: str, mode: Mode) -> str:
+    return t(lang, f"mode.{_MODE_KEY[mode]}.label")
+
+
+def _mode_description(lang: str, mode: Mode) -> str:
+    return t(lang, f"mode.{_MODE_KEY[mode]}.desc")
+
+
+def thread_panel(state: ThreadState, objective_available: bool, *, restricted_text: bool = False,
+                 lang: str = EN_DEFAULT) -> Message:
+    lang = normalize_locale(lang)
     revision = state.control_revision
-    text = f"## Conversation · {_MODE_LABELS[state.mode]}\n{_MODE_DESCRIPTIONS[state.mode]}"
     if restricted_text and state.mode == Mode.CHAT:
-        text = "## Conversation · Chat\nText replies only. No agent tools or project writes."
+        text = f"{t(lang, 'thread.title')} · {_mode_label(lang, Mode.CHAT)}\n{t(lang, 'mode.chat.restricted')}"
+    else:
+        text = f"{t(lang, 'thread.title')} · {_mode_label(lang, state.mode)}\n{_mode_description(lang, state.mode)}"
     obj = state.objective
     if state.mode == Mode.OBJECTIVE:
         if obj:
-            text += f"\n**{obj.phase.value.title()}** · {len(obj.verified)}/{len(obj.criteria)} verified · {obj.steps} steps"
+            text += "\n" + t(lang, "thread.objective.line", phase=t(lang, f"phase.{obj.phase.value}"),
+                             verified=len(obj.verified), total=len(obj.criteria), steps=obj.steps)
             if obj.block:
-                criterion = f" (criterion {obj.blocked_on + 1})" if obj.blocked_on is not None else ""
-                text += f"\n{obj.block.label.capitalize()}{criterion}."
+                criterion = (t(lang, "thread.objective.criterion", index=obj.blocked_on + 1)
+                             if obj.blocked_on is not None else "")
+                text += f"\n{t(lang, 'block.' + obj.block.name.lower()).capitalize()}{criterion}."
             if obj.pending:
-                text += "\nA step is pending."
+                text += f"\n{t(lang, 'thread.objective.pending')}"
         if not objective_available:
-            text += "\nNo objective backend is connected."
+            text += f"\n{t(lang, 'thread.objective.no_backend')}"
     menu: Select = {"type": 3, "custom_id": custom_id(Action.MODE, revision), "min_values": 1,
                     "max_values": 1, "options": [
-                        {"label": label, "value": mode.value, "default": state.mode == mode}
-                        for mode, label in _MODE_LABELS.items()
+                        {"label": _mode_label(lang, mode), "value": mode.value, "default": state.mode == mode}
+                        for mode in Mode
                         if objective_available or not restricted_text or mode != Mode.OBJECTIVE]}
-    buttons = [button("Refresh", Action.REFRESH, revision), button("Details", Action.DETAILS, revision)]
+    buttons = [button(t(lang, "thread.button.refresh"), Action.REFRESH, revision),
+               button(t(lang, "thread.button.details"), Action.DETAILS, revision)]
     rows: list[Row] = [{"type": 1, "components": [menu]}]
     if state.mode == Mode.OBJECTIVE:
         running = obj is not None and obj.phase == Phase.RUNNING
         paused = obj is not None and obj.phase == Phase.PAUSED
         pause_blocked = obj is not None and obj.pending and obj.session_id is None
         rows.append({"type": 1, "components": [
-            button("Start", Action.START, revision, disabled=not objective_available or state.active, style=1),
-            button("Pause", Action.PAUSE, revision, disabled=not running or pause_blocked),
-            button("Resume", Action.RESUME, revision, disabled=not paused or not objective_available),
-            button("Stop", Action.STOP, revision, disabled=not state.active, style=4),
+            button(t(lang, "thread.button.start"), Action.START, revision,
+                   disabled=not objective_available or state.active, style=1),
+            button(t(lang, "thread.button.pause"), Action.PAUSE, revision, disabled=not running or pause_blocked),
+            button(t(lang, "thread.button.resume"), Action.RESUME, revision,
+                   disabled=not paused or not objective_available),
+            button(t(lang, "thread.button.stop"), Action.STOP, revision, disabled=not state.active, style=4),
         ]})
     rows.append({"type": 1, "components": buttons})
     return message(text, *rows)
 
 
-def objective_modal(revision: int, nonce: str) -> ModalCallback:
-    return {"type": 9, "data": {"title": "Start an objective", "custom_id": f"{custom_id(Action.SUBMIT, revision)}:{nonce}",
+def objective_modal(revision: int, nonce: str, *, lang: str = EN_DEFAULT) -> ModalCallback:
+    lang = normalize_locale(lang)
+    return {"type": 9, "data": {"title": t(lang, "modal.title"), "custom_id": f"{custom_id(Action.SUBMIT, revision)}:{nonce}",
                                 "components": [
-        {"type": 18, "label": "Goal", "description": "Plan: <brief>, Read: <approved ID>, or Verify: <approved ID>.", "component": {
+        {"type": 18, "label": t(lang, "modal.goal.label"), "description": t(lang, "modal.goal.desc"), "component": {
             "type": 4, "custom_id": "goal", "style": 2, "min_length": 1, "max_length": 400, "required": True}},
-        {"type": 18, "label": "Success criteria", "description": "Use plan.recorded, document.read, or document.sha256, respectively.", "component": {
+        {"type": 18, "label": t(lang, "modal.criteria.label"), "description": t(lang, "modal.criteria.desc"), "component": {
             "type": 4, "custom_id": "criteria", "style": 2, "min_length": 1, "max_length": 1100, "required": True}},
     ]}}
 
 
-def config_panel() -> Message:
-    return message("## Hermes configuration\nOpen private model and fallback controls for this profile.",
-                   {"type": 1, "components": [button("Configuration", Action.CONFIG)]})
+def config_panel(*, lang: str = EN_DEFAULT) -> Message:
+    lang = normalize_locale(lang)
+    return message(f"{t(lang, 'panel.config.title')}\n{t(lang, 'panel.config.body')}",
+                   {"type": 1, "components": [button(t(lang, "panel.config.button"), Action.CONFIG)]})
 
 
-def kanban_panel() -> Message:
-    return message("## Kanban\nInspect status counts for the linked board. Manage tasks in Hermes.",
-                   {"type": 1, "components": [button("Board status", Action.KANBAN)]})
+def kanban_panel(*, lang: str = EN_DEFAULT) -> Message:
+    lang = normalize_locale(lang)
+    return message(f"{t(lang, 'panel.kanban.title')}\n{t(lang, 'panel.kanban.body')}",
+                   {"type": 1, "components": [button(t(lang, "panel.kanban.button"), Action.KANBAN)]})
+
+
+def execution_panel(*, lang: str = EN_DEFAULT) -> Message:
+    lang = normalize_locale(lang)
+    return message(f"{t(lang, 'panel.execution.title')}\n{t(lang, 'panel.execution.body')}",
+                   {"type": 1, "components": [button(t(lang, "panel.execution.button"), Action.EXECUTION)]})
 
 
 @dataclass(frozen=True)
@@ -241,20 +263,46 @@ class PublicEvent:
     result: EventResult
 
 
-def config_view(summary: ConfigSummary) -> str:
-    return (f"## Profile configuration\nMain model configured: {'yes' if summary.main_model_set else 'no'}"
-            f"\nConfigured fallback entries: {summary.fallback_count}")
+def config_view(summary: ConfigSummary, *, lang: str = EN_DEFAULT) -> str:
+    lang = normalize_locale(lang)
+    return (f"{t(lang, 'view.config.title')}\n"
+            + t(lang, "view.config.main", value=t(lang, "yes" if summary.main_model_set else "no"))
+            + f"\n{t(lang, 'view.config.fallbacks', count=summary.fallback_count)}")
 
 
-def kanban_view(statuses: tuple[KanbanStatus, ...] | Mapping[KanbanStatus, int]) -> str:
+def kanban_view(statuses: tuple[KanbanStatus, ...] | Mapping[KanbanStatus, int], *, lang: str = EN_DEFAULT) -> str:
+    lang = normalize_locale(lang)
     counts = statuses if isinstance(statuses, Mapping) else Counter(statuses)
     if not any(counts.values()):
-        return "## Kanban\nNo tasks in the scoped board snapshot."
-    return "## Kanban\n" + "\n".join(f"- {status.value}: {counts[status]}"
-                                      for status in KanbanStatus if counts.get(status))
+        return f"{t(lang, 'panel.kanban.title')}\n{t(lang, 'view.kanban.empty')}"
+    return (f"{t(lang, 'panel.kanban.title')}\n" + "\n".join(
+        t(lang, "view.count", label=t(lang, "view.kanban.status." + status.value), count=counts[status])
+        for status in KanbanStatus if counts.get(status)))
 
 
-def details_view(events: tuple[PublicEvent, ...]) -> str:
-    return ("## Redacted execution activity\n" + "\n".join(
-        f"- {event.kind.value}: {event.result.value}" for event in events[-20:])) if events else (
-        "## Redacted execution activity\nNo recorded events for this thread.")
+def details_view(events: tuple[PublicEvent, ...], *, lang: str = EN_DEFAULT) -> str:
+    lang = normalize_locale(lang)
+    title = t(lang, "view.details.title")
+    if not events:
+        return f"{title}\n{t(lang, 'view.details.empty')}"
+    return title + "\n" + "\n".join(
+        t(lang, "view.event", kind=t(lang, "event.kind." + event.kind.value),
+          result=t(lang, "event.result." + event.result.value))
+        for event in events[-20:])
+
+
+# États persistés de la file d'approbation (prompt-approvals.sqlite) ; jamais localisés
+# comme clés, seulement comme libellés affichés.
+APPROVAL_STATES = ("pending", "reply_only", "execution", "rejected",
+                   "claimed_reply", "claimed_execution", "purged")
+
+
+def execution_view(counts: Mapping[str, int], *, lang: str = EN_DEFAULT) -> str:
+    """Projection expurgée des décisions de revue : états et compteurs, jamais de contenu."""
+    lang = normalize_locale(lang)
+    title = t(lang, "view.execution.title")
+    if not any(counts.values()):
+        return f"{title}\n{t(lang, 'view.execution.empty')}"
+    return title + "\n" + "\n".join(
+        t(lang, "view.count", label=t(lang, "review.state." + state), count=counts[state])
+        for state in APPROVAL_STATES if counts.get(state))

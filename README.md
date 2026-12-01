@@ -1,36 +1,27 @@
 # DiscordHermesManager
 
-Plugin auto-hébergé pour faire de Discord l’interface principale de Hermes. **Version de développement : la v1.0 n’est pas disponible.** Testez uniquement avec un profil et un serveur Discord dédiés. Le bootstrap configure les ressources nécessaires ; le montage des panneaux requiert la passerelle native et les prérequis du guide.
+DiscordHermesManager est un plugin auto-hébergé pour administrer un profil Hermes depuis Discord. Le bootstrap vérifie le serveur et crée les ressources privées. Le parcours stable documenté utilise la passerelle Discord Hermes ; le bot autonome en développement peut monter les panneaux sans démarrer cette passerelle.
 
-```sh
-hermes plugins install https://github.com/Ograynes/DiscordHermesManager --enable
-# Configurer d’abord le token localement, selon docs/bootstrap.md.
-hermes discord-hermes-manager check --guild-id "$GUILD_ID"
-hermes discord-hermes-manager provision --guild-id "$GUILD_ID"
-```
+## Installer le plugin
 
-Voir [le guide du bootstrap](docs/bootstrap.md) (dont le mode Communauté et les droits nécessaires), [les panneaux Components V2](docs/runtime-panels.md) et [le pilote du pont natif](docs/pilot.md), désactivé par défaut. Les [patchs natifs](compat/README.md) sont inclus sous [licence MIT](LICENSE).
+1. Préparez un profil Hermes et un serveur Discord de test avec le mode Communauté. Le [guide du bootstrap](docs/bootstrap.md) indique les permissions du bot, la commande d'installation et la configuration locale du token.
+2. Exécutez `check` avant `provision`. Le bootstrap crée la catégorie `Hermes`, le salon `hermes-config`, le forum `kanban` et le rôle de gestion. Il ne démarre pas la passerelle et n'attribue pas le rôle.
+3. Configurez la passerelle native avec le même bot. Suivez le [guide des panneaux](docs/runtime-panels.md) pour afficher les contrôles et les tester avec le rôle exact.
 
-## Périmètre de la v1.0
+Une [version v1.0.0](https://github.com/Ograynes/DiscordHermesManager/releases/tag/v1.0.0) a été publiée. L'existence du tag ne signifie pas que tous les parcours avancés ont été vérifiés en conditions réelles. Le guide indique comment épingler une révision précise à l'installation.
 
-- **Installation :** installation depuis GitHub sur son propre Hermes. Le token du bot est configuré localement. Après vérification du serveur cible et des droits effectifs du bot, installation et réparation des salons, forums et panneaux sans doublons. L’installateur signale les prérequis Discord qui nécessitent une action manuelle.
-- **Interface Discord :** salons de configuration et panneaux Components V2. Boutons, menus et formulaires pour les paramètres, chats, projets, Kanban, options, modèles, plugins et skills. Les commandes slash restent des raccourcis. L’interface web Hermes reste disponible en secours.
-- **Projets et chats :** un forum créé automatiquement par projet sous la catégorie `Hermes`, un fil par conversation. Messages et pièces jointes dans les deux sens avec une seule session Hermes, accessible aussi dans Desktop. Les modifications et suppressions Discord sont répercutées sans relancer l’agent. La suppression d’un chat Hermes conserve le fil Discord, le renomme `[DELETED] Titre du chat` et arrête la synchronisation.
-- **Historique :** aperçu de l’audience, de la destination et du contenu avant reprise des conversations historiques rattachées à un projet ; aucun déplacement automatique des anciens chats sans projet. Une reprise après interruption ne doit pas créer de doublons.
-- **Modèles :** utiliser les réglages natifs `Modèle principal` et `Modèles de secours` du profil Hermes, modifiables depuis Discord et Desktop ; pas de route codée en dur ni de redémarrage. Le pont accepte les fils HTTP supportés plus les abonnements Vibe (`mistral-vibe-acp`) et Antigravity (`antigravity-subscription-directsdk`) en tours one-shot sans outils ; Codex OAuth est aussi supporté. Le basculement suit l’ordre de la chaîne configurée. Ne pas présenter une API facturée à l’usage comme un abonnement.
-- **Kanban :** forum `kanban`, un fil par tâche, tags de statut, fiche mise à jour automatiquement.
-- **Accès et activité :** rôle configuré par l’installateur pour déclencher Hermes, utiliser les outils, modifier les réglages et ouvrir les détails d’exécution. Résumé public dans le fil ; détails réservés au rôle : commandes réellement lancées, résultats, erreurs, sous-agents, modèle utilisé et basculement. Pas de secrets, de raisonnements internes ni d’accès implicite aux conversations privées.
+## Panneaux et Kanban
 
-### Modes de conversation
+Les panneaux Components V2 donnent accès à la configuration des modèles, à la gestion des projets et à l'inventaire des plugins et skills. La synchronisation des tâches Kanban et les changements de statut depuis Discord sont des options distinctes. Le [guide des panneaux](docs/runtime-panels.md) précise les droits et les limites de chaque contrôle.
 
-Le mode est sélectionnable par fil avec un menu ; le choix reste après redémarrage et est visible avant l’envoi.
+## Bot autonome en développement
 
-- **Chat** : conversation normale, selon les outils et permissions du projet.
-- **Plan** : analyser et proposer des étapes ; ne pas modifier le projet ni exécuter des actions à effet de bord. Un passage explicite à l’exécution est requis.
-- **Objectif** : définir le résultat et les critères de réussite, exécuter les étapes autorisées, rendre la progression visible, puis vérifier le résultat ou signaler précisément le blocage. Boutons **Pause**, **Reprendre** et **Arrêter** ; aucune extension des permissions par le mode.
+Le [guide du bot autonome, en français et en anglais](docs/standalone.md) décrit `/deploy` et la file d’approbation privée à activer séparément. Par défaut aucun texte n’est transmis à Hermes. Le mode expérimental « Réponse seule » permet un tour texte sur un modèle local après accord, sans ouvrir l’exécution ni les fournisseurs distants.
 
-[Objectif](docs/runtime-panels.md#opt-in-to-bounded-objectif), désactivé par défaut, peut enregistrer un brouillon de plan (`plan.recorded`), lire un document non secret autorisé (`document.read`) ou vérifier son SHA-256 (`document.sha256`) dans un fil projet autorisé. L’opérateur accorde chaque opération documentaire localement ; seule la preuve de lecture ou de vérification est affichée en privé, jamais le contenu. Aucune étape de plan n’est exécutée et aucun accès aux outils génériques ou au terminal n’est accordé.
+## Pont Discord et Desktop expérimental
 
-### Publication
+Le [pilote du pont natif](docs/pilot.md) reste désactivé par défaut. Il nécessite une révision précise de Hermes et [trois patchs épinglés](compat/README.md). La session partagée, la reprise d'historique, les modes de conversation et le basculement entre fournisseurs font partie du pilote. Ne les activez pas sur un profil de production sans avoir validé le parcours voulu sur un profil jetable.
 
-La CI vérifie les sommes épinglées, l’application des patchs et les tests hors ligne. Le parcours complet reste à valider avant de taguer la v1.0 : notamment **Objectif**, la reprise de l’historique, le basculement sur les abonnements et le test réel Discord ↔ Hermes. Les configurations privées, tokens et historiques ne font pas partie du dépôt.
+## Vérification et licence
+
+La CI vérifie les sommes, l'application des patchs et les tests hors ligne. La [liste de validation d'une release](docs/release-checklist.md) sépare ces vérifications des essais sur Discord et auprès des fournisseurs. Le dépôt ne contient ni tokens, ni historique de conversation, ni configuration privée. Le code est sous [licence MIT](LICENSE).

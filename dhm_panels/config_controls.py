@@ -6,6 +6,7 @@ import secrets
 import time
 
 from .components import PREFIX, config_view, message
+from .i18n import EN as EN_DEFAULT, normalize_locale, t
 from .model_settings import MAX_FALLBACKS, Choice, SettingsView, route_label
 
 
@@ -29,7 +30,8 @@ class ConfigControls:
     def __init__(self):
         self._editors: dict[str, Editor] = {}
 
-    def open(self, interaction, view: SettingsView):
+    def open(self, interaction, view: SettingsView, *, lang: str = EN_DEFAULT):
+        lang = normalize_locale(lang)
         token = secrets.token_hex(16)
         now = time.monotonic()
         self._editors = {key: editor for key, editor in self._editors.items() if editor.expires > now}
@@ -50,24 +52,24 @@ class ConfigControls:
 
         stock = [(route_label(route), route) for route in view.models]
         if view.primary_editable:
-            menu("main", "Set main model", stock)
+            menu("main", t(lang, "cfg.set_main"), stock)
         if view.fallbacks_editable:
             if view.summary.fallback_count < MAX_FALLBACKS:
-                menu("add", "Append a fallback", stock)
+                menu("add", t(lang, "cfg.append_fallback"), stock)
             positions = [(f"{index + 1}. {label}", index) for index, label in enumerate(view.fallback_labels)]
-            menu("remove", "Remove a fallback", positions)
-            menu("up", "Move a fallback up one position", positions[1:])
-        text = config_view(view.summary)
+            menu("remove", t(lang, "cfg.remove_fallback"), positions)
+            menu("up", t(lang, "cfg.move_up"), positions[1:])
+        text = config_view(view.summary, lang=lang)
         if view.main_label:
-            text += f"\nCurrent main route: {view.main_label}"
+            text += "\n" + t(lang, "cfg.current_main", label=view.main_label)
         if view.fallback_labels:
             text += "\n" + "\n".join(f"{idx + 1}. {label}" for idx, label in enumerate(view.fallback_labels))
         if not view.primary_editable:
-            text += "\nThis main route can only be edited in Desktop or the CLI."
+            text += "\n" + t(lang, "cfg.main_locked")
         if not view.fallbacks_editable:
-            text += "\nThis fallback list can only be edited in Desktop or the CLI."
+            text += "\n" + t(lang, "cfg.fallbacks_locked")
         if available:
-            text += "\nA selection saves immediately. Open Configuration again for each additional change."
+            text += "\n" + t(lang, "cfg.hint")
             self._editors[token] = Editor(interaction.user.id, interaction.id, interaction.message.id,
                                           now + 300, view.revision, available)
         return {"type": 4, "data": message(text, *rows, private=True)}

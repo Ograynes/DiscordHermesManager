@@ -10,6 +10,7 @@ import secrets
 import time
 
 from .components import PREFIX, message, notice
+from .i18n import EN as EN_DEFAULT, normalize_locale, t
 from .project_store import ProjectRefused, create_project, creation_root, project_list
 from .routes import Surface
 
@@ -20,11 +21,13 @@ CREATE = PROJECT_PREFIX + "create"
 SUBMIT = PROJECT_PREFIX + "submit:"
 
 
-def projects_panel():
-    return message("## Hermes projects\nList projects privately or register an approved workspace for this profile.",
+def projects_panel(*, lang: str = EN_DEFAULT):
+    lang = normalize_locale(lang)
+    return message(f"{t(lang, 'panel.projects.title')}\n{t(lang, 'panel.projects.body')}",
                    {"type": 1, "components": [
                        {"type": 2, "style": 2, "label": label, "custom_id": custom, "disabled": False}
-                       for label, custom in (("List projects", LIST), ("Create project", CREATE))
+                       for label, custom in ((t(lang, "panel.projects.list"), LIST),
+                                             (t(lang, "panel.projects.create"), CREATE))
                    ]})
 
 
@@ -60,30 +63,32 @@ class ProjectControls:
         self.runtime, self.rollout = runtime, rollout
         self.forms: dict[str, Form] = {}
 
-    async def handle(self, interaction, custom):
+    async def handle(self, interaction, custom, *, lang: str = EN_DEFAULT):
         """Return a private reply, or None if the modal/write already acknowledged."""
+        lang = normalize_locale(lang)
         rt, sdk = self.runtime, self.runtime.discord
         if interaction.type == sdk.InteractionType.modal_submit and custom.startswith(SUBMIT):
-            return await self._submit(interaction, custom)
+            return await self._submit(interaction, custom, lang=lang)
         if (interaction.type != sdk.InteractionType.component or custom not in (LIST, CREATE)
                 or interaction.data.get("component_type") != 2
                 or rt._prepare(interaction, surface=Surface.PROJECTS) is None):
-            raise ProjectRefused("These controls are unavailable here or you do not have the configured role.")
+            raise ProjectRefused(t(lang, "notice.denied"))
         if custom == LIST:
             return notice(await asyncio.wait_for(asyncio.to_thread(project_list, rt.home), timeout=1.5))
         root = await asyncio.wait_for(asyncio.to_thread(
             creation_root, rt.home, rt.directory, str(interaction.guild_id), str(interaction.channel_id),
         ), timeout=1.5)
         if root is None:
-            return notice("Project creation is disabled until an operator configures an approved workspace root.")
+            return notice(t(lang, "project.no_root"))
         now = time.monotonic()
         self.forms = {key: form for key, form in self.forms.items() if form.deadline > now}
         if len(self.forms) >= 256:
-            return notice("Too many open project forms. Try again in a few minutes.")
+            return notice(t(lang, "project.too_many_forms"))
         token = SUBMIT + secrets.token_urlsafe(18)
-        modal = sdk.ui.Modal(title="Create Hermes project", custom_id=token, timeout=300)
+        modal = sdk.ui.Modal(title=t(lang, "project.modal.title"), custom_id=token, timeout=300)
         for key, label, help_text in (
-            ("name", "Project name", None), ("folder", "Existing folder key", "Use the folder name, not a path."),
+            ("name", t(lang, "project.modal.name"), None),
+            ("folder", t(lang, "project.modal.folder"), t(lang, "project.modal.folder_help")),
         ):
             modal.add_item(sdk.ui.Label(text=label, description=help_text, component=sdk.ui.TextInput(
                 custom_id=key, min_length=1, max_length=64, required=True,
@@ -99,7 +104,8 @@ class ProjectControls:
             modal.stop()  # Bot-level on_interaction owns submit handling.
         return None
 
-    async def _submit(self, interaction, custom):
+    async def _submit(self, interaction, custom, *, lang: str = EN_DEFAULT):
+        lang = normalize_locale(lang)
         rt, sdk = self.runtime, self.runtime.discord
         form = self.forms.get(custom)
         fields = _fields(interaction.data)
@@ -108,7 +114,7 @@ class ProjectControls:
                     getattr(interaction.message, "id", None))
                 != (form.actor, form.application, form.guild, form.channel, form.landing)
                 or rt._prepare(interaction, surface=Surface.PROJECTS) is None):
-            return notice("This project form is unavailable. Open Create project again.")
+            return notice(t(lang, "project.form_unavailable"))
         del self.forms[custom]
         try:
             await interaction.response.defer(ephemeral=True, thinking=True)
@@ -116,20 +122,20 @@ class ProjectControls:
             log.warning("DiscordHermesManager could not acknowledge project creation")
             return None
         try:
-            if rt._prepare(interaction, surface=Surface.PROJECTS) is None:
-                raise ProjectRefused("The role or panel scope changed. Open Create project again.")
+            if rt._prepare(interaction, surface=Surface.PROJECTS) is None or not await rt.extra_write_gate(interaction):
+                raise ProjectRefused(t(lang, "project.scope_changed"))
             # Do not timeout an acknowledged worker-thread mutation.
             project_id, created = await asyncio.to_thread(
                 create_project, rt.home, rt.directory, str(form.guild), str(form.channel), form.root, *fields,
             )
-            saved = "Created and verified" if created else "Already registered and verified"
+            saved = t(lang, "project.saved_created" if created else "project.saved_existing")
             # Data vs rollout: the save is verified above; rollout is only ever
             # claimed when the native provisioner's destination checks out.
             rollout = await rt.check_project_rollout(self.rollout, interaction)
-            text = f"{saved} in this Hermes profile (`{project_id}`).\n{rollout}"
+            text = t(lang, "project.saved", saved=saved, project_id=project_id, rollout=rollout)
         except ProjectRefused as exc:
             text = str(exc)
         except (Exception, SystemExit):
-            text = "Project save could not be verified. Check Desktop before retrying."
+            text = t(lang, "project.save_failed")
         await rt.reply_to_deferred(interaction, notice(text))
         return None
