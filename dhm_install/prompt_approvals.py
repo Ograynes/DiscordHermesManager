@@ -164,7 +164,7 @@ class PromptApprovals:
         with self._transaction() as db:
             rows = db.execute("""UPDATE prompt_approvals SET state = 'purged', digest = NULL
                 WHERE guild = ? AND (? IS NULL OR author = ?)
-                AND state IN ('pending','reply_only','execution')
+                AND (state IN ('pending','reply_only','execution') OR (state = 'claimed_reply' AND digest IS NOT NULL))
                 RETURNING guild, review_channel, review_message""",
                 (guild_id, author_id, author_id)).fetchall()
         return tuple(ReviewMessage(*row) for row in rows if row[2] is not None)
@@ -175,7 +175,7 @@ class PromptApprovals:
         with self._transaction() as db:
             db.executemany("""UPDATE prompt_approvals SET state = 'purged', digest = NULL
                 WHERE guild = ? AND channel = ? AND message = ?
-                AND state IN ('pending','reply_only','execution')""",
+                AND (state IN ('pending','reply_only','execution') OR (state = 'claimed_reply' AND digest IS NOT NULL))""",
                 ((guild_id, channel_id, snowflake(message_id)) for message_id in message_ids))
 
     def claim(self, source: SourceMessage, fetched_text: str, *, now: int, audience: str,
@@ -196,3 +196,14 @@ class PromptApprovals:
         if row is None:
             return None
         return Grant.REPLY_ONLY if row[0] == "claimed_reply" else Grant.EXECUTION
+    def active_reply(self, source: SourceMessage, text: str, *, now: int, revision: str, audience: str) -> bool:
+        with self._transaction() as db:
+            return db.execute("""SELECT 1 FROM prompt_approvals WHERE guild = ? AND channel = ? AND message = ?
+                AND author = ? AND digest = ? AND expires > ? AND revision = ? AND audience = ?
+                AND state = 'claimed_reply'""", (*source.key, _digest(text), now, revision, audience)).fetchone() is not None
+
+    def finish_reply(self, source: SourceMessage) -> None:
+        # A terminal tombstone is enough for replay prevention. Do not retain the text hash.
+        with self._transaction() as db:
+            db.execute("""UPDATE prompt_approvals SET digest = NULL WHERE guild = ? AND channel = ? AND message = ?
+                AND author = ? AND state = 'claimed_reply'""", source.key)

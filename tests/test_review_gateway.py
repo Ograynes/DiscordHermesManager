@@ -1,5 +1,7 @@
 import asyncio
 from importlib.util import find_spec
+import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
@@ -12,7 +14,8 @@ HAS_DISCORD = find_spec("discord") is not None
 if TYPE_CHECKING or HAS_DISCORD:
     import discord
     from dhm_install.standalone import Gateway
-    from dhm_install.review_gateway import PREFIX
+    from dhm_install.review_gateway import NATIVE_PREFIX, PREFIX
+    from dhm_install.native_reply import native_loopback
 
 from dhm_install.prompt_approvals import Decision, Grant, ReviewMessage, SourceMessage
 
@@ -20,7 +23,7 @@ from dhm_install.prompt_approvals import Decision, Grant, ReviewMessage, SourceM
 @unittest.skipUnless(HAS_DISCORD, "requires the standalone Discord SDK")
 class ReviewGatewayTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        directory = Path(self.enterContext(TemporaryDirectory()))
+        directory = self.directory = Path(self.enterContext(TemporaryDirectory()))
         self.op = NS(id=15, managed=False, is_default=lambda: False)
         self.scope = {"guild_id": "10", "guild_owner_id": "11", "bot_id": "12", "category_id": "20",
                       "config_channel_id": "21", "kanban_forum_id": "22"}
@@ -33,7 +36,7 @@ class ReviewGatewayTests(unittest.IsolatedAsyncioTestCase):
                           {"id": "17", "permissions": "8", "managed": False}]
         self.raw_members = [{"user": {"id": mid}, "roles": []} for mid in ("11", "12", "16")]
         self.raw_source = {"id": "24", "guild_id": "10", "type": 0, "parent_id": "20", "permission_overwrites": []}
-        api = Mock()
+        api = self.api = Mock()
         api.request.side_effect = lambda method, path: {
             "/channels/23": {"id": "23", "guild_id": "10", "type": 0, "permission_overwrites": self.acl},
             "/channels/24": self.raw_source,
@@ -247,3 +250,99 @@ class ReviewGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.raw_source["type"] = 12
         await self.gateway.on_message(self.msg)
         self.review_channel.send.assert_not_awaited()
+    def enable_reply(self, engine):
+        assert self.gateway.review is not None
+        self.gateway.review.reply_engine = engine
+        self.gateway.review.prefix = NATIVE_PREFIX
+        self.writes = []
+        self.receipt = None
+        original_read = self.api.request.side_effect
+
+        def rest(method, path, payload=None):
+            if path == "/channels/24/messages" and method == "POST":
+                assert payload is not None
+                self.writes.append(payload)
+                self.receipt = {"id": "70", "type": 19, "author": {"id": "12"}, "channel_id": "24",
+                                "content": payload["content"], "message_reference": payload["message_reference"]}
+                return {"id": "70"}
+            if path == "/channels/24/messages/70" and method == "GET":
+                return self.receipt
+            return original_read(method, path)
+        self.api.request.side_effect = rest
+
+    def reply_click(self, choice=Decision.APPROVE_REPLY, *, user=11):
+        click = self.click(choice, user=user)
+        click.data["custom_id"] = NATIVE_PREFIX + choice.value
+        return click
+
+    async def test_inflight_purge_prevents_late_reply(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def engine(content, *, before_attempt):
+            await before_attempt()
+            entered.set()
+            await release.wait()
+            return "No late publication"
+
+        self.enable_reply(engine)
+        await self.gateway.on_message(self.msg)
+        click = self.reply_click()
+        turn = asyncio.create_task(self.gateway.on_interaction(click))
+        self.addAsyncCleanup(self._stop_task, turn)
+        await asyncio.wait_for(entered.wait(), 2)
+        view = await self.purge_preview("16")
+        await view.children[0].callback(self.click(Decision.REJECT))
+        release.set()
+        await turn
+        self.assertIn("non confirmée", click.edit_original_response.call_args.kwargs["content"])
+        self.assertEqual(self.writes, [])
+        await self.gateway.on_interaction(self.reply_click())
+        self.assertEqual(self.writes, [])
+
+    async def _stop_task(self, task):
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    @unittest.skipUnless(os.environ.get("DHM_TEST_NATIVE") == "1", "requires pinned Hermes runtime")
+    async def test_native_wire_and_exact_discord_reply_without_tools(self):
+        from aiohttp import web
+        calls = []
+
+        async def complete(request):
+            calls.append((request.path, await request.json()))
+            return web.json_response({"choices": [{"finish_reason": "stop", "message": {
+                "role": "assistant", "content": "Une réponse à la source"}}]})
+
+        app = web.Application()
+        app.router.add_post("/{endpoint:.*}", complete)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        port = runner.addresses[0][1]
+        home = self.directory / "profile"
+        home.mkdir(mode=0o700)
+        (home / "config.yaml").write_text(json.dumps({
+            "model": {"provider": "custom", "default": "fixture", "base_url": f"http://127.0.0.1:{port}/v1"},
+            "fallback_providers": [{"provider": "custom", "model": "never", "base_url": f"http://127.0.0.1:{port}/fallback"}],
+        }))
+        self.enterContext(patch.dict(os.environ, {"HERMES_HOME": str(home)}))
+        self.enable_reply(native_loopback(home))
+        await self.gateway.on_message(self.msg)
+        await self.gateway.on_interaction(self.click(Decision.APPROVE_REPLY))  # dry-run namespace
+        await self.gateway.on_interaction(self.reply_click(Decision.APPROVE_EXECUTION))
+        await self.gateway.on_interaction(self.reply_click(user=16))
+        self.assertEqual(calls, [])
+        self.assertEqual(self.writes, [])
+        approved = self.reply_click()
+        await self.gateway.on_interaction(approved)
+        self.assertIn("Réponse confirmée", approved.edit_original_response.call_args.kwargs["content"])
+        await self.gateway.on_interaction(self.reply_click())
+        self.assertEqual(calls, [("/v1/chat/completions", {"model": "fixture", "messages": [
+            {"role": "user", "content": self.msg.content}]})])
+        self.assertEqual(len(self.writes), 1)
+        self.assertEqual(self.writes[0]["message_reference"], {"type": 0, "guild_id": "10", "channel_id": "24",
+                         "message_id": "50", "fail_if_not_exists": True})
+        self.assertEqual(self.writes[0]["allowed_mentions"], {"parse": [], "replied_user": False})
+        self.api.request.assert_any_call("GET", "/channels/24/messages/70")

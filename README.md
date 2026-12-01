@@ -16,7 +16,7 @@ Les panneaux Components V2 donnent accès à la configuration des modèles, à l
 
 ## Bot autonome en développement
 
-Le [guide du bot autonome, en français et en anglais](docs/standalone.md) décrit `/deploy` et la file d’approbation privée à activer séparément. Les décisions sont enregistrées, mais aucun message n’est encore transmis à Hermes.
+Le [guide du bot autonome, en français et en anglais](docs/standalone.md) décrit `/deploy` et la file d’approbation privée à activer séparément. Par défaut aucun texte n’est transmis à Hermes. Le mode expérimental « Réponse seule » permet un tour texte sur un modèle local après accord, sans ouvrir l’exécution ni les fournisseurs distants.
 
 ## Pont Discord et Desktop expérimental
 

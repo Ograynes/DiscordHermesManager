@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import sqlite3
 import time
 
 import discord
 
-from .discord import SetupError, snowflake
-from .prompt_approvals import Decision, PromptApprovals, ReviewMessage, SourceMessage
+from .discord import SetupError, obj, snowflake
+from .native_reply import ReplyEngine
+from .prompt_approvals import Decision, Grant, PromptApprovals, ReviewMessage, SourceMessage
 from .review_audience import observe
 
 PREFIX = "dhm-review:v1:"
+NATIVE_PREFIX = "dhm-review:v2:"
 TTL = 15 * 60
 NO_MENTIONS = discord.AllowedMentions.none()
 LABELS = {
@@ -28,11 +31,21 @@ class SourceChanged(SetupError):
     """Positive Discord evidence that the binding is no longer valid."""
 
 
+@dataclass(frozen=True)
+class Recorded:
+    source: SourceMessage
+    policy: dict
+    audience: str
+    text: str | None
+
+
 class ReviewGateway:
-    def __init__(self, client, deployment, review_id: str):
+    def __init__(self, client, deployment, review_id: str, *, reply_engine: ReplyEngine | None = None):
         self.client = client
         self.deployment = deployment
         self.review_id = snowflake(review_id)
+        self.reply_engine = reply_engine
+        self.prefix = NATIVE_PREFIX if reply_engine is not None else PREFIX
         self.queue = PromptApprovals(deployment.directory / "prompt-approvals.sqlite")
         self._lock = deployment.policy_lock
         self._audience_slots = asyncio.Semaphore(2)
@@ -157,14 +170,17 @@ class ReviewGateway:
                     return
                 view = discord.ui.View(timeout=None)
                 for decision, label in LABELS.items():
-                    view.add_item(discord.ui.Button(label=label, custom_id=PREFIX + decision.value,
+                    view.add_item(discord.ui.Button(label=label, custom_id=self.prefix + decision.value,
+                                                   disabled=self.reply_engine is not None and decision is Decision.APPROVE_EXECUTION,
                                                    style=discord.ButtonStyle.danger if decision is Decision.APPROVE_EXECUTION
                                                    else discord.ButtonStyle.secondary))
                 try:
                     link = f"https://discord.com/channels/{source.guild_id}/{source.channel_id}/{source.message_id}"
-                    sent = await review.send(f"**Demande Hermes / Hermes request**\n<{link}>\n"
-                                             "Décision seulement, aucun envoi à Hermes.\n"
-                                             "Records a decision only; nothing is sent to Hermes.", view=view,
+                    help_text = ("Réponse seule : modèle local. Exécution inactive.\n"
+                                 "Reply only: local model. Execution is disabled." if self.reply_engine else
+                                 "Décision seulement, aucun envoi à Hermes.\n"
+                                 "Records a decision only; nothing is sent to Hermes.")
+                    sent = await review.send(f"**Demande Hermes / Hermes request**\n<{link}>\n{help_text}", view=view,
                                              allowed_mentions=NO_MENTIONS, nonce=source.message_id)
                     observed = await review.fetch_message(sent.id)
                     if (observed.id == sent.id and str(observed.channel.id) == self.review_id
@@ -181,15 +197,24 @@ class ReviewGateway:
         payload = interaction.data or {}
         custom = payload.get("custom_id")
         if (interaction.type != discord.InteractionType.component or payload.get("component_type") != 2
-                or not isinstance(custom, str) or not custom.startswith(PREFIX)):
+                or not isinstance(custom, str) or not custom.startswith(self.prefix)):
             return
         fr = interaction.locale == discord.Locale.french
         await interaction.response.defer(ephemeral=True, thinking=True)
         outcome = ("Demande indisponible ou accès refusé." if fr else "Request unavailable or access denied.")
         try:
-            if await self.record(interaction, Decision(custom[len(PREFIX):])):
-                if custom == PREFIX + Decision.REJECT.value:
+            choice = Decision(custom[len(self.prefix):])
+            if self.reply_engine is not None and choice is Decision.APPROVE_EXECUTION:
+                raise SetupError("Tool-enabled execution is not installed")
+            recorded = await self.record(interaction, choice)
+            if recorded:
+                if choice is Decision.REJECT:
                     outcome = "Demande refusée." if fr else "Request rejected."
+                elif choice is Decision.APPROVE_REPLY and self.reply_engine is not None:
+                    outcome = ("Réponse non confirmée. Aucun renvoi automatique." if fr else
+                               "Reply not confirmed. No automatic retry.")
+                    await self.reply(recorded, self.reply_engine)
+                    outcome = "Réponse confirmée dans le salon source." if fr else "Reply confirmed in the source channel."
                 else:
                     outcome = ("Accord enregistré. Aucun envoi à Hermes : moteur non connecté." if fr else
                                "Approval saved. Nothing was sent: the Hermes engine is not connected.")
@@ -240,10 +265,74 @@ class ReviewGateway:
         async with self._lock:
             if policy != await asyncio.to_thread(self.deployment.current):
                 return None
-            return await asyncio.to_thread(self.queue.decide, review, choice,
-                                           actor_id=str(interaction.user.id), current_owner_id=str(guild.owner_id),
-                                           now=int(time.time()), revision=policy["revision"],
-                                           fetched_text=fetched_text, audience=audience)
+            accepted = await asyncio.to_thread(self.queue.decide, review, choice,
+                                               actor_id=str(interaction.user.id), current_owner_id=str(guild.owner_id),
+                                               now=int(time.time()), revision=policy["revision"],
+                                               fetched_text=fetched_text, audience=audience)
+        return Recorded(accepted, policy, audience, fetched_text) if accepted else None
+
+    async def reply(self, request: Recorded, engine: ReplyEngine):
+        source, policy, audience, text = request.source, request.policy, request.audience, request.text
+        if text is None:
+            raise SetupError("No approved text")
+        revision = policy["revision"]
+        async with self._lock:
+            if policy != await asyncio.to_thread(self.deployment.current):
+                raise SetupError("Deployment changed")
+            claimed = await asyncio.to_thread(self.queue.claim, source, text, now=int(time.time()), revision=revision,
+                                               audience=audience, expected=Grant.REPLY_ONLY)
+        if claimed is not Grant.REPLY_ONLY:
+            raise SetupError("Reply grant is no longer available")
+
+        async def verify_remote():
+            guild = await self.client.fetch_guild(int(source.guild_id))
+            if guild.id != int(source.guild_id) or str(guild.owner_id) != policy["scope"]["guild_owner_id"]:
+                raise SourceChanged("Server owner changed")
+            if await self.audience(source, policy) != audience:
+                raise SourceChanged("Audience changed")
+            if (await self.original(source, policy, guild)).content != text:
+                raise SourceChanged("Source text changed")
+
+        async def verify_local():
+            if (policy != await asyncio.to_thread(self.deployment.current)
+                    or not await asyncio.to_thread(self.queue.active_reply, source, text, now=int(time.time()),
+                                                   revision=revision, audience=audience)):
+                raise SetupError("Reply grant was revoked or expired")
+
+        async def before_attempt():
+            await verify_remote()
+            async with self._lock:
+                await verify_local()
+
+        try:
+            answer = await engine(text, before_attempt=before_attempt)
+            if not isinstance(answer, str) or not answer.strip() or len(answer.encode("utf-16-le")) > 4000:
+                raise SetupError("Answer does not fit one Discord message")
+            await verify_remote()
+            async with self._lock:
+                await verify_local()
+                await self.post_reply(source, policy["scope"]["bot_id"], answer)
+        finally:
+            await asyncio.to_thread(self.queue.finish_reply, source)
+
+    async def post_reply(self, source: SourceMessage, bot_id: str, text: str):
+        path = f"/channels/{source.channel_id}/messages"
+        reference = {"type": 0, "guild_id": source.guild_id, "channel_id": source.channel_id,
+                     "message_id": source.message_id, "fail_if_not_exists": True}
+        payload = {"content": text, "message_reference": reference, "flags": 4,
+                   "allowed_mentions": {"parse": [], "replied_user": False},
+                   "nonce": "r" + source.message_id, "enforce_nonce": True}
+        api = self.deployment.api
+        sent = obj(await asyncio.to_thread(api.request, "POST", path, payload))
+        receipt_id = snowflake(sent.get("id"))
+        receipt = obj(await asyncio.to_thread(api.request, "GET", f"{path}/{receipt_id}"))
+        observed_ref = obj(receipt.get("message_reference"))
+        if (receipt.get("id") != receipt_id or receipt.get("channel_id") != source.channel_id
+                or obj(receipt.get("author")).get("id") != bot_id or receipt.get("type") != 19
+                or receipt.get("content") != text
+                or any(observed_ref.get(key) != reference[key] for key in ("guild_id", "channel_id", "message_id"))):
+            raise SetupError("Discord reply receipt could not be verified")
+
 
 
 def purge_text(fr, key):

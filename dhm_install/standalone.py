@@ -14,6 +14,7 @@ import discord
 from discord import app_commands
 
 from .discord import DiscordAPI, SetupError, snowflake
+from .native_reply import ReplyEngine, load as load_reply_engine
 from .provision import setup
 from .review_gateway import ReviewGateway
 from .state import read, write
@@ -35,6 +36,8 @@ TEXT = {
     "draft": ("Scope: **{scope}**\nOP role: {role}\nOrdinary-message access requested: **{listen}**\nOP is a trusted role. No roles are assigned by this command.", "Périmètre : **{scope}**\nRôle OP : {role}\nÉcoute des messages ordinaires demandée : **{listen}**\nOP est un rôle de confiance. Cette commande n’attribue aucun rôle."),
     "disabled": ("Deployment creates the private Discord layout and saves these choices. Message dispatch is not connected in this build.", "Le déploiement crée les ressources privées et enregistre ces choix. L’envoi des messages à Hermes n’est pas branché dans cette version."),
     "saved": ("Discord resources verified and policy saved. Hermes dispatch remains disabled.", "Ressources Discord vérifiées et politique enregistrée. L’envoi à Hermes reste désactivé."),
+    "local_reply": ("On approval, Reply only sends the exact text to the local model and replies in the source channel. Tool execution is disabled.", "Après accord, Réponse seule envoie le texte exact au modèle local et répond dans le salon source. L’exécution avec outils est désactivée."),
+    "saved_reply": ("Discord resources verified and policy saved. Only approved local text replies are enabled.", "Ressources Discord vérifiées et politique enregistrée. Seules les réponses locales approuvées sont activées."),
     "failed": ("Deployment failed or the policy changed. Run `/deploy` again to review. Do not delete the provisioning journal.", "Le déploiement a échoué ou la politique a changé. Relance `/deploy` pour vérifier. Ne supprime pas le journal de provisionnement."),
     "revoke": ("Stop ordinary-message review", "Arrêter la revue des messages"),
     "revoked": ("Ordinary-message review stopped. Existing approvals are no longer valid.", "Revue des messages arrêtée. Les accords existants ne sont plus valides."),
@@ -111,9 +114,11 @@ class Deployment:
 
 
 class DeployView(discord.ui.View):
-    def __init__(self, service: Deployment, owner_id: int, locale, snapshot, *, bot_id: int | None = None):
+    def __init__(self, service: Deployment, owner_id: int, locale, snapshot, *, bot_id: int | None = None,
+                 local_reply: bool = False):
         super().__init__(timeout=300)
         self.service, self.owner_id, self.locale, self.snapshot = service, owner_id, locale, snapshot
+        self.local_reply = local_reply
         self.role_id = None
         self.entire_guild = False
         self.listen_requested = False
@@ -156,7 +161,8 @@ class DeployView(discord.ui.View):
     def summary(self):
         role = f"<@&{self.role_id}>" if self.role_id else self.t("role_needed")
         return self.t("draft", scope=self.t("guild" if self.entire_guild else "managed"),
-                      role=role, listen=self.t("yes" if self.listen_requested else "no")) + "\n\n" + self.t("disabled")
+                      role=role, listen=self.t("yes" if self.listen_requested else "no")) + "\n\n" + self.t(
+                          "local_reply" if self.local_reply else "disabled")
 
     async def refresh(self, interaction):
         await interaction.response.edit_message(content=self.summary(), view=self, allowed_mentions=discord.AllowedMentions.none())
@@ -200,7 +206,7 @@ class DeployView(discord.ui.View):
         except (SetupError, OSError, sqlite3.Error):
             message = self.t("failed")
         else:
-            message = self.t("saved")
+            message = self.t("saved_reply" if self.local_reply and self.listen_requested else "saved")
         await interaction.edit_original_response(content=message, view=None)
 
     async def cancel(self, interaction):
@@ -225,13 +231,14 @@ class DeployView(discord.ui.View):
 
 
 class Gateway(discord.Client):
-    def __init__(self, service: Deployment, *, review_channel_id: str | None = None):
+    def __init__(self, service: Deployment, *, review_channel_id: str | None = None,
+                 reply_engine: ReplyEngine | None = None):
         intents = discord.Intents.none()
         if review_channel_id is not None:
             intents.guilds = intents.guild_messages = intents.message_content = True
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
         self.service = service
-        self.review = ReviewGateway(self, service, review_channel_id) if review_channel_id else None
+        self.review = ReviewGateway(self, service, review_channel_id, reply_engine=reply_engine) if review_channel_id else None
         self.target = discord.Object(id=int(service.guild_id))
         self.tree = app_commands.CommandTree(self)
 
@@ -282,7 +289,8 @@ class Gateway(discord.Client):
                 if guild.owner_id == interaction.user.id:
                     snapshot = await asyncio.to_thread(self.service.current)
                     view = DeployView(self.service, interaction.user.id, interaction.locale, snapshot,
-                                      bot_id=self.user.id if self.user else None)
+                                      bot_id=self.user.id if self.user else None,
+                                      local_reply=self.review is not None and self.review.reply_engine is not None)
                     await interaction.edit_original_response(content=view.summary(), view=view)
                     return
             except (discord.HTTPException, SetupError, OSError):
@@ -327,8 +335,11 @@ def main():
     parser = argparse.ArgumentParser(description="Run the standalone DiscordHermesManager deployment bot")
     parser.add_argument("--guild-id", required=True)
     parser.add_argument("--state-dir", type=Path, required=True)
-    parser.add_argument("--review-channel-id", help="Opt in to the private review queue; no Hermes dispatch")
+    parser.add_argument("--review-channel-id", help="Opt in to the private review queue")
+    parser.add_argument("--reply-profile", type=Path, help="Opt in to native local text replies; path must equal HERMES_HOME")
     args = parser.parse_args()
+    if args.reply_profile is not None and args.review_channel_id is None:
+        parser.error("--reply-profile requires --review-channel-id")
     token = os.environ.get("DHM_DISCORD_BOT_TOKEN", "")
     try:
         api = DiscordAPI(token)
@@ -337,7 +348,8 @@ def main():
         if args.state_dir.is_symlink() or (os.name == "posix" and
                 (args.state_dir.stat().st_uid != os.getuid() or args.state_dir.stat().st_mode & 0o077)):
             raise SetupError("Use a private state directory owned by the service account")
-        Gateway(service, review_channel_id=args.review_channel_id).run(token)
+        engine = load_reply_engine(args.reply_profile) if args.reply_profile is not None else None
+        Gateway(service, review_channel_id=args.review_channel_id, reply_engine=engine).run(token)
     except (SetupError, OSError, discord.DiscordException):
         parser.exit(1, "Discord gateway startup failed. Check bot credentials, guild and state directory.\n")
 
