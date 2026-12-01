@@ -253,13 +253,22 @@ class KanbanControls:
             if entry.target != target:
                 raise Refused(_STALE)
             del self.confirmations[token]  # Single-use, even while the access reads are in flight.
-        await asyncio.wait_for(self.remote_access(interaction, install, guild, target), timeout=6)
         if confirming:
             if entry is None:
                 raise Refused(_STALE)
-            status = await asyncio.to_thread(self.commit, install, entry, interaction_id)
+            # The local reconciler also holds the provisioning file lock while
+            # doing Discord I/O. Wait on its async gate before taking that file
+            # lock; never reattempt a native transition with an uncertain result.
+            async with asyncio.timeout(6):
+                await rt.mount_lock.acquire()
+            try:
+                await asyncio.wait_for(self.remote_access(interaction, install, guild, target), timeout=6)
+                status = await asyncio.to_thread(self.commit, install, entry, interaction_id)
+            finally:
+                rt.mount_lock.release()
             await rt.reply_to_deferred(interaction, notice(f"Confirmed in Hermes: **{status}**. The forum tag syncs separately."))
             return
+        await asyncio.wait_for(self.remote_access(interaction, install, guild, target), timeout=6)
         status = target.binding[1]
         if status not in _LABEL:
             raise Refused("No Discord status action is supported for this task. Manage it in Hermes.")
