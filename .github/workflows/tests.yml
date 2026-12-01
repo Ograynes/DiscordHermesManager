@@ -36,5 +36,21 @@ jobs:
           git -C upstream checkout --quiet --detach FETCH_HEAD
           for patch in "$PWD/compat/hermes-discord-forum.patch" "$PWD/compat/hermes-discord-forum-migration.patch" "$PWD/compat/hermes-discord-forum-subscriptions.patch"; do
             git -C upstream apply --check --whitespace=error "$patch"
-            git -C upstream apply --whitespace=error "$patch"
+            git -C upstream apply --index --whitespace=error "$patch"
           done
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Run native fixtures against the patched pinned runtime
+        run: |
+          fixture="$(mktemp -d "$RUNNER_TEMP/dhm-native.XXXXXXXX")"
+          mkdir -p "$fixture/home" "$fixture/tmp"
+          bootstrap="$(command -v python)"
+          (
+            cd upstream
+            env -i PATH="$PATH" HOME="$fixture/home" TMPDIR="$fixture/tmp" \
+              "$bootstrap" -m pm.build_env --source "$PWD" --out "$fixture/venv" --python "$bootstrap" --extra discord
+          )
+          env -i PATH="$PATH" HOME="$fixture/home" TMPDIR="$fixture/tmp" PYTHONPATH="$PWD/upstream" \
+            DHM_TEST_NATIVE=1 HERMES_DISABLE_LAZY_INSTALLS=1 \
+            "$fixture/venv/bin/python" -B -m unittest discover -s tests -v
