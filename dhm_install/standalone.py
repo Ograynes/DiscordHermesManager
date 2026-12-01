@@ -14,6 +14,7 @@ import discord
 from discord import app_commands
 
 from .discord import DiscordAPI, SetupError, snowflake
+from .exec_engine import ExecutionEngine, load as load_exec_engine
 from .native_reply import ReplyEngine, load as load_reply_engine, require_private_home
 from .panel_host import load_panels
 from .provision import setup
@@ -233,14 +234,16 @@ class DeployView(discord.ui.View):
 
 class Gateway(discord.Client):
     def __init__(self, service: Deployment, *, review_channel_id: str | None = None,
-                 reply_engine: ReplyEngine | None = None, panels_home: Path | None = None):
+                 reply_engine: ReplyEngine | None = None, exec_engine: ExecutionEngine | None = None,
+                 panels_home: Path | None = None):
         intents = discord.Intents.none()
         intents.guilds = review_channel_id is not None or panels_home is not None
         if review_channel_id is not None:
             intents.guild_messages = intents.message_content = True
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
         self.service = service
-        self.review = ReviewGateway(self, service, review_channel_id, reply_engine=reply_engine) if review_channel_id else None
+        self.review = (ReviewGateway(self, service, review_channel_id, reply_engine=reply_engine,
+                                      exec_engine=exec_engine) if review_channel_id else None)
         self.panels = load_panels(self, service, panels_home) if panels_home is not None else None
         self._panel_poll: asyncio.Task | None = None
         self.target = discord.Object(id=int(service.guild_id))
@@ -366,10 +369,18 @@ def main():
     parser.add_argument("--state-dir", type=Path, required=True)
     parser.add_argument("--review-channel-id", help="Opt in to the private review queue")
     parser.add_argument("--reply-profile", type=Path, help="Opt in to native local text replies; path must equal HERMES_HOME")
+    parser.add_argument("--exec-profile", type=Path,
+                        help="Opt in to isolated tool execution on the pinned engine; path must equal HERMES_HOME")
+    parser.add_argument("--exec-workspace", type=Path,
+                        help="Dedicated private workspace for the execution worker; required with --exec-profile")
     parser.add_argument("--panels-profile", type=Path, help="Opt in to native panels on this bot; path must equal HERMES_HOME")
     args = parser.parse_args()
     if args.reply_profile is not None and args.review_channel_id is None:
         parser.error("--reply-profile requires --review-channel-id")
+    if (args.exec_profile is None) != (args.exec_workspace is None):
+        parser.error("--exec-profile and --exec-workspace are required together")
+    if args.exec_profile is not None and args.review_channel_id is None:
+        parser.error("--exec-profile requires --review-channel-id")
     token = os.environ.get("DHM_DISCORD_BOT_TOKEN", "")
     try:
         api = DiscordAPI(token)
@@ -379,9 +390,17 @@ def main():
                 (args.state_dir.stat().st_uid != os.getuid() or args.state_dir.stat().st_mode & 0o077)):
             raise SetupError("Use a private state directory owned by the service account")
         engine = load_reply_engine(args.reply_profile) if args.reply_profile is not None else None
+        exec_engine = None
+        if args.exec_profile is not None:
+            args.exec_workspace.mkdir(mode=0o700, parents=True, exist_ok=True)
+            workspace = args.exec_workspace.resolve()
+            state_dir = args.state_dir.resolve()
+            if workspace == state_dir or workspace in state_dir.parents or state_dir in workspace.parents:
+                raise SetupError("The execution workspace must be separate from the state directory")
+            exec_engine = load_exec_engine(args.exec_profile, workspace)
         if args.panels_profile is not None:
             require_private_home(args.panels_profile)
-        Gateway(service, review_channel_id=args.review_channel_id, reply_engine=engine,
+        Gateway(service, review_channel_id=args.review_channel_id, reply_engine=engine, exec_engine=exec_engine,
                 panels_home=args.panels_profile).run(token)
     except (SetupError, OSError, discord.DiscordException):
         parser.exit(1, "Discord gateway startup failed. Check bot credentials, guild and state directory.\n")

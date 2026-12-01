@@ -94,3 +94,69 @@ class PromptApprovalTests(unittest.TestCase):
         self.assertFalse(self.offer())
         self.assertEqual(self.queue.purge("100", actor_id=self.owner, current_owner_id=self.owner), (other_review,))
         self.assertIsNone(self.decide(review=other_review))
+    def prepare_execution(self):
+        self.prepare()
+        self.assertEqual(self.decide(Decision.APPROVE_EXECUTION), self.source)
+        self.assertIs(self.queue.claim(self.source, self.text, now=13, audience=self.audience,
+                                       expected=Grant.EXECUTION), Grant.EXECUTION)
+
+    def test_execution_grant_activity_close_and_no_replay(self):
+        self.prepare_execution()
+        now = 14
+        self.assertTrue(self.queue.active_execution(self.source, self.text, now=now, revision="", audience=self.audience))
+        # Restart durability: a fresh handle still sees the in-flight execution.
+        self.assertTrue(PromptApprovals(self.path).active_execution(self.source, self.text, now=now, revision="",
+                                                                    audience=self.audience))
+        self.queue.finish_execution(self.source)
+        restarted = PromptApprovals(self.path)
+        self.assertFalse(restarted.active_execution(self.source, self.text, now=now, revision="", audience=self.audience))
+        self.assertIsNone(restarted.claim(self.source, self.text, now=now, audience=self.audience))
+        self.assertFalse(restarted.offer(self.source, self.text, review_channel="300", now=now, expires=now + 10,
+                                         audience=self.audience))
+        with restarted._transaction() as db:
+            row = db.execute("SELECT state, digest FROM prompt_approvals WHERE guild = '100' AND message = '201'").fetchone()
+        self.assertEqual(row[0], "claimed_execution")
+        self.assertIsNone(row[1])
+
+    def test_purge_and_invalidation_stop_inflight_execution(self):
+        self.prepare_execution()
+        now = 14
+        self.assertTrue(self.queue.active_execution(self.source, self.text, now=now, revision="", audience=self.audience))
+        self.assertEqual(self.queue.purge("100", actor_id="402", current_owner_id=self.owner), ())
+        self.assertTrue(self.queue.active_execution(self.source, self.text, now=now, revision="", audience=self.audience))
+        self.assertEqual(self.queue.purge("100", actor_id=self.owner, current_owner_id=self.owner), (self.review,))
+        self.assertFalse(self.queue.active_execution(self.source, self.text, now=now, revision="", audience=self.audience))
+        self.assertIsNone(self.queue.claim(self.source, self.text, now=now, audience=self.audience))
+        self.assertFalse(self.queue.offer(self.source, self.text, review_channel="300", now=now, expires=now + 10,
+                                          audience=self.audience))
+        # Same coverage for source invalidation (edit/delete) while claimed.
+        other = SourceMessage("100", "200", "202", "402")
+        review = ReviewMessage("100", "300", "302")
+        self.assertTrue(self.queue.offer(other, self.text, review_channel="300", now=10, expires=40,
+                                         revision="", audience=self.audience))
+        self.assertTrue(self.queue.bind(other, review, now=11))
+        self.assertEqual(self.queue.decide(review, Decision.APPROVE_EXECUTION, actor_id=self.owner,
+                                           current_owner_id=self.owner, now=12, fetched_text=self.text,
+                                           audience=self.audience), other)
+        self.assertIs(self.queue.claim(other, self.text, now=13, audience=self.audience, expected=Grant.EXECUTION),
+                      Grant.EXECUTION)
+        self.assertTrue(self.queue.active_execution(other, self.text, now=14, revision="", audience=self.audience))
+        self.queue.invalidate_source("100", "200", ("202",))
+        self.assertFalse(self.queue.active_execution(other, self.text, now=14, revision="", audience=self.audience))
+        self.assertIsNone(self.queue.claim(other, self.text, now=14, audience=self.audience))
+
+    def test_execution_activity_requires_exact_text_audience_revision_and_expiry(self):
+        self.prepare_execution()
+        self.assertFalse(self.queue.active_execution(self.source, self.text + " edited", now=14, revision="",
+                                                     audience=self.audience))
+        self.assertFalse(self.queue.active_execution(self.source, self.text, now=14, revision="",
+                                                     audience="b" * 64))
+        self.assertFalse(self.queue.active_execution(self.source, self.text, now=14, revision="other",
+                                                     audience=self.audience))
+        self.assertFalse(self.queue.active_execution(self.source, self.text, now=21, revision="",
+                                                     audience=self.audience))
+        self.assertTrue(self.queue.active_execution(self.source, self.text, now=19, revision="",
+                                                    audience=self.audience))
+        # A reply claim on an execution grant must not succeed and vice versa.
+        self.assertIsNone(self.queue.claim(self.source, self.text, now=14, audience=self.audience,
+                                           expected=Grant.REPLY_ONLY))

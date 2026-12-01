@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+import json
+import os
 import sqlite3
 import time
+from uuid import uuid4
 
 import discord
 
 from .discord import SetupError, obj, snowflake
+from .exec_engine import ExecutionEngine
 from .native_reply import ReplyEngine
 from .prompt_approvals import Decision, Grant, PromptApprovals, ReviewMessage, SourceMessage
 from .review_audience import observe
@@ -40,15 +44,18 @@ class Recorded:
 
 
 class ReviewGateway:
-    def __init__(self, client, deployment, review_id: str, *, reply_engine: ReplyEngine | None = None):
+    def __init__(self, client, deployment, review_id: str, *, reply_engine: ReplyEngine | None = None,
+                 exec_engine: ExecutionEngine | None = None):
         self.client = client
         self.deployment = deployment
         self.review_id = snowflake(review_id)
         self.reply_engine = reply_engine
-        self.prefix = NATIVE_PREFIX if reply_engine is not None else PREFIX
+        self.exec_engine = exec_engine
+        self.prefix = NATIVE_PREFIX if (reply_engine is not None or exec_engine is not None) else PREFIX
         self.queue = PromptApprovals(deployment.directory / "prompt-approvals.sqlite")
         self._lock = deployment.policy_lock
         self._audience_slots = asyncio.Semaphore(2)
+        self._exec_task: asyncio.Task | None = None
 
     async def current_owner(self, interaction):
         guild_id = int(self.deployment.guild_id)
@@ -74,15 +81,27 @@ class ReviewGateway:
         await interaction.edit_original_response(content=f"{summary}\n{purge_text(fr, 'expires')}",
                                                  view=view, allowed_mentions=NO_MENTIONS)
 
+    async def _abort_execution(self):
+        # Revocation or drift stops the isolated worker; nothing is replayed.
+        task = self._exec_task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        abort = getattr(self.exec_engine, "abort", None) if self.exec_engine is not None else None
+        if abort is not None:
+            await abort()
+
     async def purge(self, interaction, member_id: str | None):
         async with self._lock:
             guild = await self.current_owner(interaction)
+            await self._abort_execution()
             await asyncio.to_thread(self.queue.purge, self.deployment.guild_id, actor_id=str(interaction.user.id),
                                     current_owner_id=str(guild.owner_id), author_id=member_id)
 
     async def invalidate(self, guild_id: int | None, channel_id: int, message_ids):
         if guild_id != int(self.deployment.guild_id):
             return
+        await self._abort_execution()
         async with self._lock:
             await asyncio.to_thread(self.queue.invalidate_source, self.deployment.guild_id, str(channel_id),
                                     tuple(str(message_id) for message_id in message_ids))
@@ -171,15 +190,20 @@ class ReviewGateway:
                 view = discord.ui.View(timeout=None)
                 for decision, label in LABELS.items():
                     view.add_item(discord.ui.Button(label=label, custom_id=self.prefix + decision.value,
-                                                   disabled=self.reply_engine is not None and decision is Decision.APPROVE_EXECUTION,
+                                                   disabled=self.exec_engine is None and decision is Decision.APPROVE_EXECUTION,
                                                    style=discord.ButtonStyle.danger if decision is Decision.APPROVE_EXECUTION
                                                    else discord.ButtonStyle.secondary))
                 try:
                     link = f"https://discord.com/channels/{source.guild_id}/{source.channel_id}/{source.message_id}"
-                    help_text = ("Réponse seule : modèle local. Exécution inactive.\n"
-                                 "Reply only: local model. Execution is disabled." if self.reply_engine else
-                                 "Décision seulement, aucun envoi à Hermes.\n"
-                                 "Records a decision only; nothing is sent to Hermes.")
+                    if self.exec_engine is not None:
+                        help_text = ("Réponse seule : modèle local sans outils. Exécution : compte de service isolé, ce message uniquement.\n"
+                                     "Reply only: local model, no tools. Execute: isolated service account, this message only.")
+                    elif self.reply_engine is not None:
+                        help_text = ("Réponse seule : modèle local. Exécution inactive.\n"
+                                     "Reply only: local model. Execution is disabled.")
+                    else:
+                        help_text = ("Décision seulement, aucun envoi à Hermes.\n"
+                                     "Records a decision only; nothing is sent to Hermes.")
                     sent = await review.send(f"**Demande Hermes / Hermes request**\n<{link}>\n{help_text}", view=view,
                                              allowed_mentions=NO_MENTIONS, nonce=source.message_id)
                     observed = await review.fetch_message(sent.id)
@@ -204,7 +228,7 @@ class ReviewGateway:
         outcome = ("Demande indisponible ou accès refusé." if fr else "Request unavailable or access denied.")
         try:
             choice = Decision(custom[len(self.prefix):])
-            if self.reply_engine is not None and choice is Decision.APPROVE_EXECUTION:
+            if choice is Decision.APPROVE_EXECUTION and self.exec_engine is None:
                 raise SetupError("Tool-enabled execution is not installed")
             recorded = await self.record(interaction, choice)
             if recorded:
@@ -215,6 +239,11 @@ class ReviewGateway:
                                "Reply not confirmed. No automatic retry.")
                     await self.reply(recorded, self.reply_engine)
                     outcome = "Réponse confirmée dans le salon source." if fr else "Reply confirmed in the source channel."
+                elif choice is Decision.APPROVE_EXECUTION:
+                    outcome = ("Exécution non confirmée. Aucun renvoi automatique." if fr else
+                               "Execution not confirmed. No automatic retry.")
+                    await self.execute(recorded, self.exec_engine)
+                    outcome = "Exécution confirmée dans le salon source." if fr else "Execution confirmed in the source channel."
                 else:
                     outcome = ("Accord enregistré. Aucun envoi à Hermes : moteur non connecté." if fr else
                                "Approval saved. Nothing was sent: the Hermes engine is not connected.")
@@ -271,18 +300,44 @@ class ReviewGateway:
                                                fetched_text=fetched_text, audience=audience)
         return Recorded(accepted, policy, audience, fetched_text) if accepted else None
 
-    async def reply(self, request: Recorded, engine: ReplyEngine):
+    def _journal(self, run_id: str, lane: str, event: str, source: SourceMessage, revision: str):
+        # Append-only, prompt text never recorded: identities and workflow state only.
+        path = self.deployment.directory / "execution-journal.jsonl"
+        line = json.dumps({"ts": int(time.time()), "run_id": run_id, "lane": lane, "event": event,
+                           "source": list(source.key), "revision": revision}, sort_keys=True) + "\n"
+
+        def append():
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, line.encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+        return asyncio.to_thread(append)
+
+    async def _dispatch(self, request: Recorded, engine, *, expected: Grant, lane: str):
         source, policy, audience, text = request.source, request.policy, request.audience, request.text
         if text is None:
             raise SetupError("No approved text")
         revision = policy["revision"]
+        run_id = uuid4().hex
         async with self._lock:
             if policy != await asyncio.to_thread(self.deployment.current):
                 raise SetupError("Deployment changed")
             claimed = await asyncio.to_thread(self.queue.claim, source, text, now=int(time.time()), revision=revision,
-                                               audience=audience, expected=Grant.REPLY_ONLY)
-        if claimed is not Grant.REPLY_ONLY:
-            raise SetupError("Reply grant is no longer available")
+                                               audience=audience, expected=expected)
+        if claimed is not expected:
+            raise SetupError(f"{lane} grant is no longer available")
+        await self._journal(run_id, lane, "claimed", source, revision)
+        if lane == "execution":
+            active = lambda: asyncio.to_thread(self.queue.active_execution, source, text, now=int(time.time()),
+                                               revision=revision, audience=audience)
+            finish = lambda: asyncio.to_thread(self.queue.finish_execution, source)
+        else:
+            active = lambda: asyncio.to_thread(self.queue.active_reply, source, text, now=int(time.time()),
+                                               revision=revision, audience=audience)
+            finish = lambda: asyncio.to_thread(self.queue.finish_reply, source)
 
         async def verify_remote():
             guild = await self.client.fetch_guild(int(source.guild_id))
@@ -295,9 +350,8 @@ class ReviewGateway:
 
         async def verify_local():
             if (policy != await asyncio.to_thread(self.deployment.current)
-                    or not await asyncio.to_thread(self.queue.active_reply, source, text, now=int(time.time()),
-                                                   revision=revision, audience=audience)):
-                raise SetupError("Reply grant was revoked or expired")
+                    or not await active()):
+                raise SetupError(f"{lane} grant was revoked or expired")
 
         async def before_attempt():
             await verify_remote()
@@ -305,15 +359,39 @@ class ReviewGateway:
                 await verify_local()
 
         try:
-            answer = await engine(text, before_attempt=before_attempt)
+            await self._journal(run_id, lane, "launched", source, revision)
+            turn = asyncio.ensure_future(engine(text, before_attempt=before_attempt))
+            if lane == "execution":
+                self._exec_task = turn
+            try:
+                answer = await turn
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                # The grant was revoked mid-run: stop cleanly, never publish, never replay.
+                raise SetupError("Execution aborted by revocation") from None
+            finally:
+                if self._exec_task is turn:
+                    self._exec_task = None
             if not isinstance(answer, str) or not answer.strip() or len(answer.encode("utf-16-le")) > 4000:
                 raise SetupError("Answer does not fit one Discord message")
+            await self._journal(run_id, lane, "result", source, revision)
             await verify_remote()
             async with self._lock:
                 await verify_local()
                 await self.post_reply(source, policy["scope"]["bot_id"], answer)
+            await self._journal(run_id, lane, "published", source, revision)
+        except BaseException:
+            await self._journal(run_id, lane, "aborted", source, revision)
+            raise
         finally:
-            await asyncio.to_thread(self.queue.finish_reply, source)
+            await finish()
+
+    async def reply(self, request: Recorded, engine: ReplyEngine):
+        await self._dispatch(request, engine, expected=Grant.REPLY_ONLY, lane="reply")
+
+    async def execute(self, request: Recorded, engine: ExecutionEngine):
+        await self._dispatch(request, engine, expected=Grant.EXECUTION, lane="execution")
 
     async def post_reply(self, source: SourceMessage, bot_id: str, text: str):
         path = f"/channels/{source.channel_id}/messages"
