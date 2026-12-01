@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace as NS
-from typing import Any, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING, cast
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -107,6 +107,28 @@ class ReviewGatewayTests(unittest.IsolatedAsyncioTestCase):
         click = self.click(Decision.APPROVE_REPLY)
         await self.gateway.on_interaction(click)
         self.assertIn("refusé", click.edit_original_response.call_args.kwargs["content"])
+
+    async def test_raw_edit_revokes_a_grant_and_metadata_only_updates_do_not(self):
+        await self.gateway.on_message(self.msg)
+        await self.gateway.on_raw_message_edit(discord.RawMessageUpdateEvent(cast(Any, {"embeds": []}), self.msg))
+        await self.gateway.on_interaction(self.click(Decision.APPROVE_REPLY))
+        self.fetch.assert_awaited_once()
+        await self.gateway.on_raw_message_edit(discord.RawMessageUpdateEvent(
+            cast(Any, {"edited_timestamp": "2026-01-01T00:00:00Z"}), self.msg))
+        self.assertIsNone(self.queue.claim(SourceMessage("10", "24", "50", "16"), self.msg.content,
+                                           now=int(time.time()), revision="first"))
+
+    async def test_bulk_delete_invalidates_only_matching_sources_and_blocks_redelivery(self):
+        await self.gateway.on_message(self.msg)
+        await self.gateway.on_raw_message_delete(discord.RawMessageDeleteEvent(
+            {"guild_id": "99", "channel_id": "24", "id": "50"}))
+        card = ReviewMessage("10", "23", "60")
+        self.assertIsNotNone(self.queue.source_for(card, now=int(time.time()), revision="first"))
+        await self.gateway.on_raw_bulk_message_delete(discord.RawBulkMessageDeleteEvent(
+            {"guild_id": "10", "channel_id": "24", "ids": ["50", "51"]}))
+        self.assertIsNone(self.queue.source_for(card, now=int(time.time()), revision="first"))
+        await self.gateway.on_message(self.msg)
+        self.review_channel.send.assert_awaited_once()
 
     async def test_fresh_missing_role_prevents_decision_even_if_cache_still_has_role(self):
         await self.gateway.on_message(self.msg)

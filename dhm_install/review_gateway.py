@@ -60,6 +60,13 @@ class ReviewGateway:
             await asyncio.to_thread(self.queue.purge, self.deployment.guild_id, actor_id=str(interaction.user.id),
                                     current_owner_id=str(guild.owner_id), author_id=member_id)
 
+    async def invalidate(self, guild_id: int | None, channel_id: int, message_ids):
+        if guild_id != int(self.deployment.guild_id):
+            return
+        async with self._lock:
+            await asyncio.to_thread(self.queue.invalidate_source, self.deployment.guild_id, str(channel_id),
+                                    tuple(str(message_id) for message_id in message_ids))
+
     async def verified_review(self):
         user = self.client.user
         if user is None:

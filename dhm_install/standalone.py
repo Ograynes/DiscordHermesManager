@@ -36,6 +36,8 @@ TEXT = {
     "disabled": ("Deployment creates the private Discord layout and saves these choices. Message dispatch is not connected in this build.", "Le déploiement crée les ressources privées et enregistre ces choix. L’envoi des messages à Hermes n’est pas branché dans cette version."),
     "saved": ("Discord resources verified and policy saved. Hermes dispatch remains disabled.", "Ressources Discord vérifiées et politique enregistrée. L’envoi à Hermes reste désactivé."),
     "failed": ("Deployment failed or the policy changed. Run `/deploy` again to review. Do not delete the provisioning journal.", "Le déploiement a échoué ou la politique a changé. Relance `/deploy` pour vérifier. Ne supprime pas le journal de provisionnement."),
+    "revoke": ("Stop ordinary-message review", "Arrêter la revue des messages"),
+    "revoked": ("Ordinary-message review stopped. Existing approvals are no longer valid.", "Revue des messages arrêtée. Les accords existants ne sont plus valides."),
     "yes": ("yes", "oui"),
     "no": ("no", "non"),
 }
@@ -88,9 +90,28 @@ class Deployment:
             raise SetupError("Deployment readback failed")
         return policy
 
+    async def revoke_listening(self, actor_id: str, bot_id: str):
+        async with self.policy_lock:
+            return await asyncio.to_thread(self._revoke_listening, actor_id, bot_id)
+
+    def _revoke_listening(self, actor_id, bot_id):
+        guild = self.api.request("GET", f"/guilds/{self.guild_id}")
+        if (guild.get("id"), guild.get("owner_id")) != (self.guild_id, actor_id):
+            raise SetupError("Only the current server owner can revoke listening")
+        policy = self.current()
+        if policy is None or policy.get("ordinary_messages_requested") is not True:
+            return
+        scope = policy.get("scope") or {}
+        if (scope.get("guild_id"), scope.get("bot_id")) != (self.guild_id, bot_id):
+            raise SetupError("Listening policy belongs to another bot or server")
+        revoked = {**policy, "ordinary_messages_requested": False, "revision": uuid4().hex}
+        write(self.directory / POLICY, revoked)
+        if self.current() != revoked:
+            raise SetupError("Listening revocation readback failed")
+
 
 class DeployView(discord.ui.View):
-    def __init__(self, service: Deployment, owner_id: int, locale, snapshot):
+    def __init__(self, service: Deployment, owner_id: int, locale, snapshot, *, bot_id: int | None = None):
         super().__init__(timeout=300)
         self.service, self.owner_id, self.locale, self.snapshot = service, owner_id, locale, snapshot
         self.role_id = None
@@ -112,6 +133,9 @@ class DeployView(discord.ui.View):
         self.confirm = self.button("deploy", self.apply, style=discord.ButtonStyle.success)
         self.confirm.disabled = True
         self.button("cancel", self.cancel)
+        self.bot_id = bot_id
+        if bot_id is not None and snapshot and snapshot.get("ordinary_messages_requested") is True:
+            self.button("revoke", self.revoke, style=discord.ButtonStyle.danger)
 
     def t(self, key, **values):
         return text(self.locale, key, **values)
@@ -184,6 +208,21 @@ class DeployView(discord.ui.View):
         self.stop()
         await interaction.response.edit_message(content=self.t("cancelled"), view=None)
 
+    async def revoke(self, interaction):
+        if self.finished or self.bot_id is None:
+            await interaction.response.send_message(self.t("denied"), ephemeral=True)
+            return
+        self.finished = True
+        self.stop()
+        await interaction.response.defer()
+        try:
+            await self.service.revoke_listening(str(interaction.user.id), str(self.bot_id))
+        except (SetupError, OSError):
+            result = "failed"
+        else:
+            result = "revoked"
+        await interaction.edit_original_response(content=self.t(result), view=None)
+
 
 class Gateway(discord.Client):
     def __init__(self, service: Deployment, *, review_channel_id: str | None = None):
@@ -242,7 +281,8 @@ class Gateway(discord.Client):
                 guild = await self.fetch_guild(self.target.id)
                 if guild.owner_id == interaction.user.id:
                     snapshot = await asyncio.to_thread(self.service.current)
-                    view = DeployView(self.service, interaction.user.id, interaction.locale, snapshot)
+                    view = DeployView(self.service, interaction.user.id, interaction.locale, snapshot,
+                                      bot_id=self.user.id if self.user else None)
                     await interaction.edit_original_response(content=view.summary(), view=view)
                     return
             except (discord.HTTPException, SetupError, OSError):
@@ -252,6 +292,18 @@ class Gateway(discord.Client):
     async def on_message(self, message: discord.Message):
         if self.review:
             await self.review.offer(message)
+
+    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent):
+        if self.review and (payload.data.get("edited_timestamp") is not None or "content" in payload.data):
+            await self.review.invalidate(payload.guild_id, payload.channel_id, (payload.message_id,))
+
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
+        if self.review:
+            await self.review.invalidate(payload.guild_id, payload.channel_id, (payload.message_id,))
+
+    async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent):
+        if self.review:
+            await self.review.invalidate(payload.guild_id, payload.channel_id, payload.message_ids)
 
     async def on_interaction(self, interaction: discord.Interaction):
         if self.review:

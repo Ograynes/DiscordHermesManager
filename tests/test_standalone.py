@@ -73,6 +73,30 @@ class StandaloneDeploymentTests(unittest.IsolatedAsyncioTestCase):
             await self.service.commit(OWNER, Draft("402", False, False), None)
         self.assertEqual(self.fixture.posts, [])
 
+    async def test_owner_can_revoke_despite_provisioning_drift_and_old_wizard_cannot_restore(self):
+        active = await self.service.commit(OWNER, Draft("402", False, True), None)
+        bot_id = active["scope"]["bot_id"]
+        del self.fixture.roles["402"]
+        start = self.interaction()
+        with (patch.object(self.gateway, "fetch_guild", new=AsyncMock(return_value=SimpleNamespace(owner_id=int(OWNER)))),
+              patch.object(Gateway, "user", SimpleNamespace(id=int(bot_id)))):
+            await self.gateway.deploy(start)
+        view = start.edit_original_response.call_args.kwargs["view"]
+        button = next(item for item in view.children if getattr(item, "label", "") == "Arrêter la revue des messages")
+        self.assertEqual(len(view.to_components()), 3)
+        with self.assertRaises(SetupError):
+            await self.service.revoke_listening("700", bot_id)
+        click = self.interaction()
+        await button.callback(click)
+        self.assertIn("Revue des messages arrêtée", click.edit_original_response.call_args.kwargs["content"])
+        after = Deployment(self.service.api, self.service.directory, GUILD).current()
+        assert after is not None
+        self.assertFalse(after["ordinary_messages_requested"])
+        self.assertNotEqual(after["revision"], active["revision"])
+        self.assertEqual(len(self.fixture.posts), 4)
+        with self.assertRaisesRegex(SetupError, "policy changed"):
+            await self.service.commit(OWNER, Draft("402", False, True), active)
+
     async def test_concurrent_stale_wizard_and_no_duplicate_resources(self):
         results = await asyncio.gather(
             self.service.commit(OWNER, Draft("402", True, True), None),

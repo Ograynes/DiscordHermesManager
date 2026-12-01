@@ -152,6 +152,15 @@ class PromptApprovals:
                 (guild_id, author_id, author_id)).fetchall()
         return tuple(ReviewMessage(*row) for row in rows if row[2] is not None)
 
+    def invalidate_source(self, guild_id: str, channel_id: str, message_ids: tuple[str, ...]) -> None:
+        """Clear grants for known edited/deleted sources without enabling replay."""
+        guild_id, channel_id = snowflake(guild_id), snowflake(channel_id)
+        with self._transaction() as db:
+            db.executemany("""UPDATE prompt_approvals SET state = 'purged', digest = NULL
+                WHERE guild = ? AND channel = ? AND message = ?
+                AND state IN ('pending','reply_only','execution')""",
+                ((guild_id, channel_id, snowflake(message_id)) for message_id in message_ids))
+
     def claim(self, source: SourceMessage, fetched_text: str, *, now: int, revision: str = "") -> Grant | None:
         """Consume one approval and return its exact grant for dispatch."""
         with self._transaction() as db:
