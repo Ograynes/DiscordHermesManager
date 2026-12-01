@@ -69,9 +69,17 @@ class WorkspaceAndEnvTests(unittest.TestCase):
     def test_load_refuses_without_explicit_private_profile_or_runtime(self):
         ws = self.root / "ws"
         ws.mkdir(mode=0o700)
-        with patch.dict(os.environ, {"HERMES_HOME": str(self.home)}):
+        # Without the explicitly selected private profile, refuse even when the
+        # pinned runtime happens to be importable.
+        with patch.dict(os.environ, {"HERMES_HOME": str(self.root)}):
             with self.assertRaises(SetupError):
                 load(self.home, ws)
+        # Without the pinned runtime, refuse even with an explicit private home;
+        # patch find_spec so this holds in native CI and offline runs alike.
+        with patch.dict(os.environ, {"HERMES_HOME": str(self.home)}):
+            with patch("dhm_install.exec_engine.find_spec", return_value=None):
+                with self.assertRaises(SetupError):
+                    load(self.home, ws)
 
 
 class RunnerValidationTests(unittest.TestCase):
